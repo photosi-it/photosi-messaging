@@ -1,0 +1,178 @@
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Text;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Http.Features;
+using Microsoft.AspNetCore.Routing;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
+
+namespace PhotoSiMessaging;
+
+// `--run-job <Name>`: runs one MapJob in-process and exits, for a k8s Job or a shell, instead of waiting for the
+// trigger message the CronJob publishes. It invokes the very endpoint the sidecar would POST to, so the handler
+// gets the same DI scope (DbContext, IMessagingClient, ...), parameter binding, validators and 550/500 fault
+// mapping. Nothing else starts: no Kestrel, no hosted services, no /_init — nothing listens, nothing consumes.
+public static class MessagingJobRunner
+{
+    internal const int ExitOk = 0;
+    internal const int ExitJobFailed = 1;
+    internal const int ExitUsage = 2;
+
+    private const string RunJobArgument = "--run-job";
+
+    // Replaces app.Run() in Program.cs:  `return await app.RunMessagingAsync();`
+    // Without --run-job it runs the service as usual; with it, it runs that job and returns its exit code.
+    public static async Task<int> RunMessagingAsync(this WebApplication app)
+    {
+        var jobName = GetRunJobName(Environment.GetCommandLineArgs());
+        if (jobName is null)
+        {
+            await app.RunAsync();
+            // Main's return value overrides Environment.ExitCode: hand back whatever the run set
+            return Environment.ExitCode;
+        }
+
+        // SIGTERM (k8s activeDeadlineSeconds, eviction, Job deleted) and Ctrl+C cancel the handler's
+        // CancellationToken instead of killing the process mid-write. A second signal kills it as usual.
+        using var cancellation = new CancellationTokenSource();
+        using var sigterm = PosixSignalRegistration.Create(PosixSignal.SIGTERM, Cancel);
+        using var sigint = PosixSignalRegistration.Create(PosixSignal.SIGINT, Cancel);
+
+        // disposed at the end like RunAsync does: the logging providers (Sentry included) flush
+        await using (app)
+        {
+            return await RunJobAsync(app, jobName, cancellation.Token);
+        }
+
+        void Cancel(PosixSignalContext context)
+        {
+            if (cancellation.IsCancellationRequested)
+            {
+                return;
+            }
+
+            context.Cancel = true;
+            cancellation.Cancel();
+        }
+    }
+
+    // "--run-job <Name>" or "--run-job=<Name>" -> Name; "--run-job" with no value -> ""; absent -> null.
+    // The "=" form matters: unrecognized, it would silently start the service and hang the k8s Job.
+    internal static string? GetRunJobName(IReadOnlyList<string> args)
+    {
+        for (var i = 0; i < args.Count; i++)
+        {
+            if (args[i] == RunJobArgument)
+            {
+                return i + 1 < args.Count ? args[i + 1] : "";
+            }
+
+            if (args[i].StartsWith(RunJobArgument + "=", StringComparison.Ordinal))
+            {
+                return args[i][(RunJobArgument.Length + 1)..];
+            }
+        }
+
+        return null;
+    }
+
+    // The app is built and mapped but never started: the job's RequestDelegate runs on an in-memory HttpContext.
+    internal static async Task<int> RunJobAsync(WebApplication app, string jobName, CancellationToken cancellationToken)
+    {
+        var logger = app.Services.GetRequiredService<ILoggerFactory>().CreateLogger(typeof(MessagingJobRunner).FullName!);
+
+        var jobs = ((IEndpointRouteBuilder)app).DataSources
+            .SelectMany(source => source.Endpoints)
+            .Select(endpoint => (Endpoint: endpoint, Metadata: endpoint.Metadata.GetMetadata<JobEndpointMetadata>()))
+            .Where(job => job.Metadata is not null)
+            .ToList();
+        var matches = jobs.Where(job => job.Metadata!.Job.Name == jobName).ToList();
+        if (matches.Count != 1)
+        {
+            logger.LogCritical("--run-job {Job}: {Count} MapJob declarations with that name, expected one. Declared jobs: {Jobs}",
+                jobName, matches.Count, string.Join(", ", jobs.Select(job => job.Metadata!.Job.Name)));
+            return ExitUsage;
+        }
+
+        var (endpoint, metadata) = matches[0];
+        var job = metadata!.Job;
+
+        await using var scope = app.Services.CreateAsyncScope();
+        var context = NewJobRequest(scope.ServiceProvider, metadata, cancellationToken);
+
+        logger.LogInformation("Running job {Directory}/{Job}", job.Directory, job.Name);
+        var elapsed = Stopwatch.StartNew();
+        try
+        {
+            await endpoint.RequestDelegate!(context);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            logger.LogWarning("Job {Directory}/{Job} cancelled after {Elapsed}", job.Directory, job.Name, elapsed.Elapsed);
+            return ExitJobFailed;
+        }
+        catch (Exception ex)
+        {
+            // what escapes the endpoint filters, e.g. a payload that fails parameter binding
+            logger.LogError(ex, "Job {Directory}/{Job} crashed with {ExceptionType}", job.Directory, job.Name, ex.GetType().Name);
+            return ExitJobFailed;
+        }
+
+        var status = context.Response.StatusCode;
+        if (status is >= 200 and < 300)
+        {
+            logger.LogInformation("Job {Directory}/{Job} completed in {Elapsed}", job.Directory, job.Name, elapsed.Elapsed);
+            return ExitOk;
+        }
+
+        // the handler's exception, if any, is already logged by the MapMessaging filters (550 at its fault level,
+        // 500 at Error): a 550 business fault is still a failed run for the k8s Job
+        logger.LogError("Job {Directory}/{Job} failed with status {Status} after {Elapsed}", job.Directory, job.Name, status, elapsed.Elapsed);
+        return ExitJobFailed;
+    }
+
+    // The request the sidecar would send for the job's trigger message: POST <url> on the messaging port, with the
+    // MapJob payload as the JSON body, "{}" without one (the same body the pipeline's CronJob curl publishes).
+    private static DefaultHttpContext NewJobRequest(IServiceProvider services, JobEndpointMetadata metadata, CancellationToken cancellationToken)
+    {
+        var body = Encoding.UTF8.GetBytes(metadata.Job.Payload ?? "{}");
+        var context = new DefaultHttpContext
+        {
+            RequestServices = services,
+            RequestAborted = cancellationToken,
+        };
+
+        // the MapMessaging group answers only on the messaging port
+        context.Connection.LocalPort = metadata.Port;
+        context.Request.Method = HttpMethods.Post;
+        context.Request.Path = metadata.Url;
+        context.Request.ContentType = "application/json";
+        context.Request.ContentLength = body.Length;
+        context.Request.Body = new MemoryStream(body);
+        // Minimal API reads a [FromBody] parameter only when the server says the request can have a body
+        context.Features.Set<IHttpRequestBodyDetectionFeature>(new RequestWithBody());
+        return context;
+    }
+
+    // MapMessaging, when --run-job is on the command line: the job runs in RunMessagingAsync, before the app would
+    // start. If the app starts anyway, Program.cs still calls app.Run(), which ignores --run-job and would serve
+    // forever (a k8s Job hanging until its activeDeadlineSeconds): stop right away and say why.
+    internal static void StopOnStartup(WebApplication app)
+    {
+        app.Lifetime.ApplicationStarted.Register(() =>
+        {
+            app.Services.GetRequiredService<ILoggerFactory>().CreateLogger(typeof(MessagingJobRunner).FullName!)
+                .LogCritical("--run-job needs `return await app.RunMessagingAsync();` in place of app.Run() in Program.cs: stopping instead of serving");
+            Environment.ExitCode = ExitUsage;
+            app.Lifetime.StopApplication();
+        });
+    }
+
+    private sealed class RequestWithBody : IHttpRequestBodyDetectionFeature
+    {
+        public bool CanHaveBody => true;
+    }
+}

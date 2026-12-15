@@ -35,18 +35,24 @@ public enum JobConcurrency
 // A MapJob declaration: exported by --dump-jobs, materialized as a k8s CronJob by the deploy pipeline.
 internal sealed record JobDefinition(string Directory, string Name, string Cron, JobConcurrency Concurrency, string? Payload);
 
+// Endpoint metadata of a MapJob route: how `--run-job` (MessagingJobRunner) finds the job's endpoint and
+// builds the in-memory request the sidecar would have sent (url, payload body, messaging port).
+internal sealed record JobEndpointMetadata(JobDefinition Job, string Url, int Port);
+
 public class MessagingRouteBuilder
 {
     private readonly RouteGroupBuilder _group;
     private readonly string _consumerTag;
+    private readonly int _port;
     private readonly List<InitMessage> _messages = [];
     private readonly List<JobDefinition> _jobs = [];
     private RouteHandlerBuilder? _lastRoute;
 
-    internal MessagingRouteBuilder(RouteGroupBuilder group, string consumerTag)
+    internal MessagingRouteBuilder(RouteGroupBuilder group, string consumerTag, int port = MessagingEndpoints.DefaultPort)
     {
         _group = group;
         _consumerTag = consumerTag;
+        _port = port;
     }
 
     internal IReadOnlyList<InitMessage> Messages => _messages;
@@ -70,6 +76,8 @@ public class MessagingRouteBuilder
     // tick runs on exactly ONE replica. The schedule itself lives in a k8s CronJob that publishes
     // the trigger message: the deploy pipeline materializes/reconciles it from `--dump-jobs`
     // (cron expression, concurrency policy and optional payload sent as the message body).
+    // The same handler also runs from the command line, outside the broker: `--run-job <Name>`
+    // (see MessagingJobRunner.RunMessagingAsync).
     public MessagingRouteBuilder MapJob(string directory, string name, string cron, Delegate handler,
         JobConcurrency concurrency = JobConcurrency.Forbid, object? payload = null)
     {
@@ -84,8 +92,10 @@ public class MessagingRouteBuilder
         }
 
         MapPubSub(directory, name, handler);
-        _jobs.Add(new JobDefinition(directory, name, cron, concurrency,
-            payload is null ? null : JsonSerializer.Serialize(payload, JsonSerializerOptions.Web)));
+        var job = new JobDefinition(directory, name, cron, concurrency,
+            payload is null ? null : JsonSerializer.Serialize(payload, JsonSerializerOptions.Web));
+        _jobs.Add(job);
+        _lastRoute!.WithMetadata(new JobEndpointMetadata(job, _messages[^1].Url, _port));
         return this;
     }
 
@@ -141,7 +151,7 @@ public class MessagingRouteBuilder
 
 public static class MessagingEndpoints
 {
-    private const int DefaultPort = 8081;
+    internal const int DefaultPort = 8081;
 
     // Maps the subscribers + GET /_init and registers the dedicated listener.
     // Everything is excluded from OpenAPI and answers only on the messaging port: expose only
@@ -243,7 +253,7 @@ public static class MessagingEndpoints
             }
         });
 
-        var builder = new MessagingRouteBuilder(group, consumerTag);
+        var builder = new MessagingRouteBuilder(group, consumerTag, port);
         subscribers(builder);
 
         // CLI contract for the deploy pipeline: `dotnet <Service>.dll --dump-jobs` prints the
@@ -253,6 +263,13 @@ public static class MessagingEndpoints
         {
             Console.WriteLine(SerializeJobs(builder.Jobs));
             Environment.Exit(0);
+        }
+
+        // `--run-job <Name>` runs in RunMessagingAsync and never starts the app: if it starts anyway, Program.cs
+        // is still on app.Run() — stop instead of serving forever under a k8s Job.
+        if (MessagingJobRunner.GetRunJobName(Environment.GetCommandLineArgs()) is not null)
+        {
+            MessagingJobRunner.StopOnStartup(app);
         }
 
         var init = new InitResponse(builder.Messages.ToList());
