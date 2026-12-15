@@ -168,8 +168,18 @@ Nel pod di un Job k8s:
   `messaging.job` (resource `<Directory>/<Nome>`, dall'`ActivitySource` `PhotoSiMessaging`) e
   query e publish dell'handler ne diventano figli. Un run fallito marca lo span in errore con la
   risposta del filtro (`<Tipo>: <messaggio>` o il fault 550). Senza la variabile manca la radice,
-  e ogni query e ogni publish diventa una traccia a sé: qui non ci sono lo span del sidecar né
-  quello della richiesta ASP.NET.
+  e ogni query e ogni publish diventa una traccia a sé: qui mancano lo span del sidecar che
+  consuma il trigger (`sidecar.consume_pubsub`) e quello della richiesta ASP.NET;
+- le chiamate verso Solace fatte dal job finiscono nella stessa traccia, con quello che
+  succede a valle:
+  - RPC: il sidecar apre `sidecar.request`, figlio della chiamata HTTP dell'app; dall'altra
+    parte seguono `sidecar.consume_rpc` e gli span del servizio chiamato;
+  - publish: il sidecar non apre span suoi (come sempre), ma il contesto viaggia nel messaggio,
+    e il `sidecar.consume_pubsub` di ogni consumer si aggancia sotto la publish del job;
+- per avere gli span `sidecar.request`, il sidecar del Job vuole le stesse env Datadog del
+  sidecar del Deployment: `DD_TRACE_ENABLED=true`, `DD_TRACE_AGENT_HOSTNAME` (IP del nodo),
+  `DD_SERVICE=sidecar:<servizio>`, `DD_ENV`. Senza, il contesto passa comunque e manca solo
+  quello span.
 
 La pipeline genera ancora solo CronJob che pubblicano il trigger: `--run-job` serve per i Job
 lanciati a mano o definiti a parte.
