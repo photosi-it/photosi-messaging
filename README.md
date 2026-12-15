@@ -113,6 +113,47 @@ di ogni messaggio fallito definitivamente (dopo i retry), pubblicandola sul topi
 `DMQ/>` per osservare i fallimenti di tutta la flotta; il flusso globale `BadPubSubMessage`
 resta invariato.
 
+### Servizi da DI, controllati all'avvio
+
+I servizi che un handler prende dalla DI si risolvono solo quando arriva il messaggio.
+`MapMessaging` controlla quindi già all'avvio che siano registrati:
+
+- i parametri `[FromServices]` e `[FromKeyedServices]` degli handler di `MapPubSub`, `MapRpc` e
+  `MapJob`, tranne gli opzionali (nullable o con un default: Minimal API passa `null`);
+- i validator di `AddValidator<T>()`.
+
+Se ne manca qualcuno lancia un'`InvalidOperationException` che li elenca tutti, con rotta e
+parametro, e il servizio non parte:
+
+- un pod nuovo non diventa ready, invece di rispondere 500 a ogni messaggio di quelle rotte;
+- un `--run-job` fallisce prima di eseguire il job.
+
+Il controllo non istanzia nulla (nessun DbContext, nessuna connessione): guarda solo se il tipo è
+registrato. Non gira nelle esecuzioni di `Program.cs` fatte dalla pipeline, dove mancano le env
+del pod e con loro le registrazioni che ne dipendono (es. Redis solo con `REDIS_CONFIGURATION`):
+
+- `--dump-jobs`;
+- la generazione OpenAPI in build (`-p:OpenApiGenerateDocumentsOnBuild=true`, stage
+  `openapi-document`).
+
+Le dipendenze *dei* servizi registrati, cioè i loro costruttori, le controlla `ValidateOnBuild`
+di ASP.NET. È attivo di default solo con `ASPNETCORE_ENVIRONMENT=Development`, mentre i pod
+girano con `live` e `develop`. Per averlo anche lì, in `Program.cs` prima di `builder.Build()`:
+
+```csharp
+builder.Host.UseDefaultServiceProvider(options =>
+{
+    options.ValidateOnBuild = true; // ogni servizio registrato ha le sue dipendenze
+    options.ValidateScopes = true;  // nessuno scoped (es. DbContext) dentro un singleton
+});
+```
+
+- `Build()` fallisce elencando i servizi non costruibili, anche in `--dump-jobs` e nella
+  generazione OpenAPI in build: una registrazione che dipende da una env assente in pipeline può
+  quindi rompere il deploy.
+- `ValidateScopes` vale anche a runtime: risolvere uno scoped da `app.Services`, fuori da uno
+  scope, lancia invece di restituire un'istanza mai rilasciata.
+
 ## Job schedulati (`MapJob`)
 
 ```csharp
@@ -152,6 +193,10 @@ dotnet CartService.dll --run-job RecalculateTotals
   - `0`: handler completato (2xx);
   - `1`: handler fallito (fault 550, eccezione, run annullato);
   - `2`: nessun `MapJob` con quel nome.
+
+  Un servizio che manca in DI ferma il processo già in `MapMessaging`, prima del job, con
+  un'eccezione non gestita (exit code diverso da 0): vedi
+  [Servizi da DI, controllati all'avvio](#servizi-da-di-controllati-allavvio).
 - SIGTERM e Ctrl+C annullano il `CancellationToken` dell'handler (un secondo segnale termina il
   processo): un handler che lo ignora arriva in fondo.
 - Se `Program.cs` è rimasto su `app.Run()`, `--run-job` non viene ignorato: il servizio si

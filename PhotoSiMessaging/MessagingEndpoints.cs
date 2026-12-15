@@ -1,10 +1,12 @@
 using Microsoft.AspNetCore.Hosting.Server.Features;
 using Microsoft.AspNetCore.Hosting.Server;
+using System.Reflection;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using FluentValidation;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Http.Metadata;
 using Microsoft.AspNetCore.Routing;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
@@ -39,6 +41,9 @@ internal sealed record JobDefinition(string Directory, string Name, string Cron,
 // builds the in-memory request the sidecar would have sent (url, payload body, messaging port).
 internal sealed record JobEndpointMetadata(JobDefinition Job, string Url, int Port);
 
+// What a route takes from DI, checked against the container by MapMessaging (FindUnregisteredServices).
+internal sealed record RouteServices(string Url, MethodInfo Handler, List<Type> Validators);
+
 public class MessagingRouteBuilder
 {
     private readonly RouteGroupBuilder _group;
@@ -46,6 +51,7 @@ public class MessagingRouteBuilder
     private readonly int _port;
     private readonly List<InitMessage> _messages = [];
     private readonly List<JobDefinition> _jobs = [];
+    private readonly List<RouteServices> _routes = [];
     private RouteHandlerBuilder? _lastRoute;
 
     internal MessagingRouteBuilder(RouteGroupBuilder group, string consumerTag, int port = MessagingEndpoints.DefaultPort)
@@ -111,6 +117,7 @@ public class MessagingRouteBuilder
             throw new InvalidOperationException("AddValidator must be chained after MapPubSub/MapRpc/MapJob.");
         }
 
+        _routes[^1].Validators.Add(typeof(TValidator));
         _lastRoute.AddEndpointFilter(async (context, next) =>
         {
             var validator = context.HttpContext.RequestServices.GetRequiredService<TValidator>();
@@ -133,7 +140,72 @@ public class MessagingRouteBuilder
         var message = BuildInitMessage(_consumerTag, type, directory, name, prefetchCount, createDmq);
         _lastRoute = _group.MapPost(message.Url, handler);
         _messages.Add(message);
+        _routes.Add(new RouteServices(message.Url, handler.Method, []));
         return this;
+    }
+
+    // The services the routes take from DI are resolved only when a message arrives (GetRequiredService), so a
+    // missing registration fails every message of that route (500) or a --run-job (exit 1), long after the deploy.
+    // Checked against the built container, resolving nothing (no DbContext created, no connection opened): only
+    // whether each type is registered. Its own dependencies are ValidateOnBuild's job (see the README).
+    internal List<string> FindUnregisteredServices(IServiceProvider services)
+    {
+        // a third-party container may not answer the question: nothing to check against
+        if (services.GetService<IServiceProviderIsService>() is not { } isService)
+        {
+            return [];
+        }
+
+        var isKeyedService = isService as IServiceProviderIsKeyedService;
+        var nullability = new NullabilityInfoContext();
+        var unregistered = new List<string>();
+        foreach (var route in _routes)
+        {
+            foreach (var parameter in route.Handler.GetParameters())
+            {
+                var attributes = parameter.GetCustomAttributes(inherit: true);
+                var keyed = attributes.OfType<FromKeyedServicesAttribute>().FirstOrDefault();
+                // only the explicit ones: an unattributed parameter is a service only if Minimal API finds it
+                // registered, and is bound from the body otherwise
+                if (keyed is null && !attributes.OfType<IFromServiceMetadata>().Any())
+                {
+                    continue;
+                }
+
+                // optional as Minimal API reads it: a default value or a nullable type -> GetService, null if missing
+                if (parameter.HasDefaultValue || nullability.Create(parameter).ReadState == NullabilityState.Nullable)
+                {
+                    continue;
+                }
+
+                var registered = keyed?.Key is { } key
+                    ? isKeyedService?.IsKeyedService(parameter.ParameterType, key) ?? true
+                    : isService.IsService(parameter.ParameterType);
+                if (!registered)
+                {
+                    var keyText = keyed?.Key is { } k ? $" with key \"{k}\"" : "";
+                    unregistered.Add($"{route.Url}: parameter {parameter.Name} needs {TypeName(parameter.ParameterType)}{keyText}");
+                }
+            }
+
+            unregistered.AddRange(route.Validators
+                .Where(validator => !isService.IsService(validator))
+                .Select(validator => $"{route.Url}: AddValidator needs {TypeName(validator)}"));
+        }
+
+        return unregistered;
+    }
+
+    // "System.Collections.Generic.IEnumerable<Foo.Bar>", not the reflection "IEnumerable`1[[...]]"
+    private static string TypeName(Type type)
+    {
+        if (!type.IsGenericType)
+        {
+            return (type.FullName ?? type.Name).Replace('+', '.');
+        }
+
+        var name = type.GetGenericTypeDefinition().FullName ?? type.Name;
+        return $"{name[..name.IndexOf('`')].Replace('+', '.')}<{string.Join(", ", type.GetGenericArguments().Select(TypeName))}>";
     }
 
     internal static InitMessage BuildInitMessage(string consumerTag, string type, string directory, string name, int? prefetchCount, bool createDmq = false)
@@ -265,6 +337,18 @@ public static class MessagingEndpoints
             Environment.Exit(0);
         }
 
+        // Stops the pod at startup (a rollout that never goes ready) and a --run-job before the job runs. Not in the
+        // pipeline's runs of Program.cs, without the pod's env and so without the registrations depending on it
+        // (e.g. Redis only with REDIS_CONFIGURATION): --dump-jobs has exited above, and build-time OpenAPI
+        // generation (the openapi-document stage) needs only the routes.
+        var unregistered = IsGeneratingOpenApiDocument() ? [] : builder.FindUnregisteredServices(app.Services);
+        if (unregistered.Count > 0)
+        {
+            throw new InvalidOperationException(
+                $"MapMessaging: {unregistered.Count} service(s) taken by the messaging handlers are not registered in DI, every message of those routes would fail:"
+                + string.Concat(unregistered.Select(line => $"{Environment.NewLine}  - {line}")));
+        }
+
         // `--run-job <Name>` runs in RunMessagingAsync and never starts the app: if it starts anyway, Program.cs
         // is still on app.Run() — stop instead of serving forever under a k8s Job.
         if (MessagingJobRunner.GetRunJobName(Environment.GetCommandLineArgs()) is not null)
@@ -275,6 +359,11 @@ public static class MessagingEndpoints
         var init = new InitResponse(builder.Messages.ToList());
         group.MapGet("/_init", () => Results.Ok(init));
     }
+
+    // `dotnet build -p:OpenApiGenerateDocumentsOnBuild=true` runs Program.cs inside the GetDocument.Insider tool
+    // (Microsoft.Extensions.ApiDescription.Server): the check ASP.NET's docs suggest for that run.
+    private static bool IsGeneratingOpenApiDocument() =>
+        Assembly.GetEntryAssembly()?.GetName().Name == "GetDocument.Insider";
 
     // Stable JSON contract consumed by the deploy pipeline (--dump-jobs). topic is the exact
     // Solace destination the CronJob curl publishes to.
