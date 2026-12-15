@@ -113,6 +113,61 @@ di ogni messaggio fallito definitivamente (dopo i retry), pubblicandola sul topi
 `DMQ/>` per osservare i fallimenti di tutta la flotta; il flusso globale `BadPubSubMessage`
 resta invariato.
 
+## Job schedulati (`MapJob`)
+
+```csharp
+messaging.MapJob("CartServiceDirectory", "RecalculateTotals", "0 3 * * *", RecalculateTotals.Handle,
+    JobConcurrency.Forbid, payload: new { ReportTypes = new[] { "Confirm" } });
+```
+
+Un job è un subscriber pub/sub come gli altri, più una definizione (cron, concurrency, payload
+opzionale) che la pipeline di deploy legge con `dotnet <Servizio>.dll --dump-jobs`. Ogni job
+diventa un CronJob k8s `job-<nome-in-kebab>` che pubblica il messaggio di trigger: la coda lo
+consegna a **una sola** replica. Il nome del CronJob non può superare i 52 caratteri: oltre,
+`MapJob` lancia già all'avvio.
+
+### Da riga di comando (`--run-job`)
+
+Lo stesso handler gira anche fuori dal broker, per esempio in un Job k8s o da shell. In
+`Program.cs`, al posto di `app.Run()`:
+
+```csharp
+return await app.RunMessagingAsync();
+```
+
+Senza argomenti il servizio parte come sempre. Con `--run-job <Nome>` (o `--run-job=<Nome>`)
+esegue quel job nel processo e restituisce l'exit code:
+
+```
+dotnet CartService.dll --run-job RecalculateTotals
+```
+
+- Chiama lo stesso endpoint che chiamerebbe il sidecar, quindi l'handler ha lo stesso scope DI
+  (DbContext, `IMessagingClient`, ...), lo stesso binding, gli stessi validator e la stessa
+  gestione 550/500. Il body è il `payload` del `MapJob`, `{}` se assente: lo stesso che
+  pubblica il CronJob.
+- Non parte nient'altro: niente Kestrel, niente hosted service, niente `/_init`. Nessuna porta
+  aperta, nessun messaggio consumato dalle code.
+- Exit code:
+  - `0`: handler completato (2xx);
+  - `1`: handler fallito (fault 550, eccezione, run annullato);
+  - `2`: nessun `MapJob` con quel nome.
+- SIGTERM e Ctrl+C annullano il `CancellationToken` dell'handler (un secondo segnale termina il
+  processo): un handler che lo ignora arriva in fondo.
+- Se `Program.cs` è rimasto su `app.Run()`, `--run-job` non viene ignorato: il servizio si
+  ferma appena avviato, con exit code `2` e un log critico, invece di restare in ascolto (un Job
+  k8s resterebbe appeso fino a `activeDeadlineSeconds`).
+
+Nel pod di un Job k8s:
+
+- `IMessagingClient` passa comunque dal sidecar: serve `sidecarmq` con `ENABLE_CONSUME=0` (solo
+  publish: non legge `/_init` e non si aggancia alle code), come sidecar nativo (`initContainers`
+  con `restartPolicy: Always`), altrimenti il Job non termina mai;
+- servono gli stessi env del Deployment (connection string, Redis, Sentry, ...).
+
+La pipeline genera ancora solo CronJob che pubblicano il trigger: `--run-job` serve per i Job
+lanciati a mano o definiti a parte.
+
 ## Deployment
 
 Richiede il container `sidecarmq` nello stesso pod. Esponi **solo la porta pubblica** sul
