@@ -23,6 +23,12 @@ public static class MessagingJobRunner
 
     private const string RunJobArgument = "--run-job";
 
+    // Root span of a --run-job run: nothing else opens one. The in-memory request skips ASP.NET's hosting layer (no
+    // request span) and no sidecar consumed a message (no sidecar.consume_pubsub), so without it every query and
+    // publish of the handler would be a trace of its own. Plain System.Diagnostics, no vendor package: Datadog's
+    // tracer turns it into a span with DD_TRACE_OTEL_ENABLED=true, an OpenTelemetry SDK listening to this source too.
+    internal static readonly ActivitySource ActivitySource = new("PhotoSiMessaging");
+
     // Replaces app.Run() in Program.cs:  `return await app.RunMessagingAsync();`
     // Without --run-job it runs the service as usual; with it, it runs that job and returns its exit code.
     public static async Task<int> RunMessagingAsync(this WebApplication app)
@@ -103,6 +109,14 @@ public static class MessagingJobRunner
         await using var scope = app.Services.CreateAsyncScope();
         var context = NewJobRequest(scope.ServiceProvider, metadata, cancellationToken);
 
+        // started before the handler, so Activity.Current flows into it: the auto-instrumented spans become children
+        var resource = $"{job.Directory}/{job.Name}";
+        using var activity = ActivitySource.StartActivity(resource);
+        activity?.SetTag("operation.name", "messaging.job"); // Datadog: the span name (else "internal")
+        activity?.SetTag("resource.name", resource);
+        activity?.SetTag("messaging.job.directory", job.Directory);
+        activity?.SetTag("messaging.job.name", job.Name);
+
         logger.LogInformation("Running job {Directory}/{Job}", job.Directory, job.Name);
         var elapsed = Stopwatch.StartNew();
         try
@@ -112,16 +126,20 @@ public static class MessagingJobRunner
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
             logger.LogWarning("Job {Directory}/{Job} cancelled after {Elapsed}", job.Directory, job.Name, elapsed.Elapsed);
+            activity?.SetStatus(ActivityStatusCode.Error, "cancelled");
             return ExitJobFailed;
         }
         catch (Exception ex)
         {
             // what escapes the endpoint filters, e.g. a payload that fails parameter binding
             logger.LogError(ex, "Job {Directory}/{Job} crashed with {ExceptionType}", job.Directory, job.Name, ex.GetType().Name);
+            activity?.AddException(ex);
+            activity?.SetStatus(ActivityStatusCode.Error, $"{ex.GetType().Name}: {ex.Message}");
             return ExitJobFailed;
         }
 
         var status = context.Response.StatusCode;
+        activity?.SetTag("messaging.job.status", status);
         if (status is >= 200 and < 300)
         {
             logger.LogInformation("Job {Directory}/{Job} completed in {Elapsed}", job.Directory, job.Name, elapsed.Elapsed);
@@ -129,9 +147,18 @@ public static class MessagingJobRunner
         }
 
         // the handler's exception, if any, is already logged by the MapMessaging filters (550 at its fault level,
-        // 500 at Error): a 550 business fault is still a failed run for the k8s Job
+        // 500 at Error): a 550 business fault is still a failed run for the k8s Job. The span gets what the filter
+        // answered ("<Type>: <message>" or the 550 fault JSON), the same text the sidecar would park in a DMQ.
         logger.LogError("Job {Directory}/{Job} failed with status {Status} after {Elapsed}", job.Directory, job.Name, status, elapsed.Elapsed);
+        activity?.SetStatus(ActivityStatusCode.Error, ResponseText(context));
         return ExitJobFailed;
+    }
+
+    private static string ResponseText(HttpContext context)
+    {
+        var body = (MemoryStream)context.Response.Body;
+        var text = Encoding.UTF8.GetString(body.GetBuffer(), 0, (int)Math.Min(body.Length, 2000));
+        return text.Length > 0 ? text : $"status {context.Response.StatusCode}";
     }
 
     // The request the sidecar would send for the job's trigger message: POST <url> on the messaging port, with the
@@ -152,6 +179,8 @@ public static class MessagingJobRunner
         context.Request.ContentType = "application/json";
         context.Request.ContentLength = body.Length;
         context.Request.Body = new MemoryStream(body);
+        // kept: on a failure its text (the filter's fault answer) becomes the span's error message
+        context.Response.Body = new MemoryStream();
         // Minimal API reads a [FromBody] parameter only when the server says the request can have a body
         context.Features.Set<IHttpRequestBodyDetectionFeature>(new RequestWithBody());
         return context;

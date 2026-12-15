@@ -1,3 +1,5 @@
+using System.Collections.Concurrent;
+using System.Diagnostics;
 using FluentValidation;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting.Server;
@@ -147,6 +149,57 @@ public class RunJobTest
         Assert.AreEqual(0, calls.Items.Count);
     }
 
+    // the run's root span: current inside the handler, so the handler's auto-instrumented spans (queries,
+    // publishes) become its children instead of traces of their own
+    [TestMethod]
+    public async Task RunJob_OpensRootActivity_CurrentInsideTheHandler()
+    {
+        using var captured = new CapturedActivities("Traced");
+        string? currentInHandler = null;
+        var (app, _) = BuildApp(m =>
+            m.MapJob("TestDirectory", "Traced", "0 3 * * *", () => { currentInHandler = Activity.Current?.Source.Name; }));
+
+        Assert.AreEqual(MessagingJobRunner.ExitOk, await Run(app, "Traced"));
+
+        var activity = captured.Single();
+        Assert.AreEqual("PhotoSiMessaging", currentInHandler);
+        Assert.AreEqual("messaging.job", activity.GetTagItem("operation.name"));
+        Assert.AreEqual("TestDirectory/Traced", activity.GetTagItem("resource.name"));
+        Assert.AreEqual(200, activity.GetTagItem("messaging.job.status"));
+        Assert.AreEqual(ActivityStatusCode.Unset, activity.Status);
+    }
+
+    // a failed run marks the span with what the MapMessaging filter answered: "<Type>: <message>" for a crash...
+    [TestMethod]
+    public async Task RunJob_HandlerCrash_MarksTheActivityWithTheExceptionText()
+    {
+        using var captured = new CapturedActivities("TracedCrash");
+        var (app, _) = BuildApp(m =>
+            m.MapJob("TestDirectory", "TracedCrash", "0 3 * * *", () => { throw new InvalidOperationException("boom"); }));
+
+        Assert.AreEqual(MessagingJobRunner.ExitJobFailed, await Run(app, "TracedCrash"));
+
+        var activity = captured.Single();
+        Assert.AreEqual(ActivityStatusCode.Error, activity.Status);
+        Assert.AreEqual("InvalidOperationException: boom", activity.StatusDescription);
+        Assert.AreEqual(500, activity.GetTagItem("messaging.job.status"));
+    }
+
+    // ...and the fault JSON for a 550
+    [TestMethod]
+    public async Task RunJob_HandlerFault_MarksTheActivityWithTheFault()
+    {
+        using var captured = new CapturedActivities("TracedFault");
+        var (app, _) = BuildApp(m =>
+            m.MapJob("TestDirectory", "TracedFault", "0 3 * * *", () => { throw new ObjectNotFoundException("nothing to clean"); }));
+
+        Assert.AreEqual(MessagingJobRunner.ExitJobFailed, await Run(app, "TracedFault"));
+
+        var activity = captured.Single();
+        Assert.AreEqual(ActivityStatusCode.Error, activity.Status);
+        StringAssert.Contains(activity.StatusDescription, "\"ExceptionCode\":\"OBJECT_NOT_FOUND\"");
+    }
+
     [DataTestMethod]
     [DataRow(new[] { "app.dll", "--run-job", "Cleanup" }, "Cleanup")]
     [DataRow(new[] { "app.dll", "--run-job=Cleanup" }, "Cleanup")]
@@ -182,6 +235,34 @@ public class RunJobTest
             await app.StopAsync();
             await app.DisposeAsync();
         }
+    }
+
+    // what a tracer would see: the PhotoSiMessaging activities of one job, once stopped
+    private sealed class CapturedActivities : IDisposable
+    {
+        private readonly ActivityListener _listener;
+        private readonly ConcurrentQueue<Activity> _stopped = new();
+
+        public CapturedActivities(string jobName)
+        {
+            _listener = new ActivityListener
+            {
+                ShouldListenTo = source => source.Name == "PhotoSiMessaging",
+                Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllDataAndRecorded,
+                ActivityStopped = activity =>
+                {
+                    if ((string?)activity.GetTagItem("messaging.job.name") == jobName)
+                    {
+                        _stopped.Enqueue(activity);
+                    }
+                },
+            };
+            ActivitySource.AddActivityListener(_listener);
+        }
+
+        public Activity Single() => _stopped.Single();
+
+        public void Dispose() => _listener.Dispose();
     }
 
     private sealed class NoServer : IServer

@@ -163,7 +163,13 @@ Nel pod di un Job k8s:
 - `IMessagingClient` passa comunque dal sidecar: serve `sidecarmq` con `ENABLE_CONSUME=0` (solo
   publish: non legge `/_init` e non si aggancia alle code), come sidecar nativo (`initContainers`
   con `restartPolicy: Always`), altrimenti il Job non termina mai;
-- servono gli stessi env del Deployment (connection string, Redis, Sentry, ...).
+- servono gli stessi env del Deployment (connection string, Redis, Sentry, ...);
+- per le tracce Datadog serve anche `DD_TRACE_OTEL_ENABLED=true`. Il run apre uno span radice
+  `messaging.job` (resource `<Directory>/<Nome>`, dall'`ActivitySource` `PhotoSiMessaging`) e
+  query e publish dell'handler ne diventano figli. Un run fallito marca lo span in errore con la
+  risposta del filtro (`<Tipo>: <messaggio>` o il fault 550). Senza la variabile manca la radice,
+  e ogni query e ogni publish diventa una traccia a sé: qui non ci sono lo span del sidecar né
+  quello della richiesta ASP.NET.
 
 La pipeline genera ancora solo CronJob che pubblicano il trigger: `--run-job` serve per i Job
 lanciati a mano o definiti a parte.
