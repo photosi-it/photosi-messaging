@@ -9,7 +9,7 @@ using PhotoSiMessaging.Exceptions;
 
 namespace PhotoSiMessaging.Test;
 
-// AddJob, the job of the new flow: the service never exposes it. Only a --run-job process maps it, on /_job/<name>,
+// AddJob: the service never exposes a job. Only a --run-job process maps it, on /_job/<name>,
 // and runs it like a message (same scope, binding and 550/500 fault mapping), without a body.
 [TestClass]
 public class AddJobTest
@@ -41,7 +41,7 @@ public class AddJobTest
     private static (WebApplication App, Calls Calls) Map(Action<MessagingRouteBuilder> map, IReadOnlyList<string> args)
     {
         var app = BuildApp();
-        MessagingEndpoints.MapMessaging(app, map, "TEST", MessagingEndpoints.DefaultPort, args);
+        MessagingEndpoints.MapMessaging(app, map, MessagingEndpoints.DefaultPort, args);
         return (app, app.Services.GetRequiredService<Calls>());
     }
 
@@ -56,19 +56,19 @@ public class AddJobTest
             .ToList();
 
     private static MessagingRouteBuilder NewBuilder() =>
-        new(WebApplication.CreateBuilder().Build().MapGroup(""), "TEST");
+        new(WebApplication.CreateBuilder().Build().MapGroup(""));
 
     // the service never exposes a job: no route on the messaging port, no /_init entry
     [TestMethod]
     public void ServerProcess_MapsNoJobRoute()
     {
         var (app, _) = Map(m => m
-            .MapPubSub("TestDirectory", "Notify", () => { })
+            .AddPubSub("notify", () => { })
             .AddJob("cleanup", (Calls c) => c.Items.Add("job")), ServerArgs);
 
         var routes = Routes(app);
 
-        CollectionAssert.Contains(routes, "/api/pubSub/TestDirectory/Notify");
+        CollectionAssert.Contains(routes, "/pubsub/notify");
         Assert.IsFalse(routes.Any(route => route.Contains("cleanup")), string.Join(", ", routes));
     }
 
@@ -88,7 +88,7 @@ public class AddJobTest
     public async Task RunJob_SubscriberWithTheSameName_RunsTheJob()
     {
         var (app, calls) = Map(m => m
-            .MapPubSub("TestDirectory", "cleanup", (Calls c) => c.Items.Add("subscriber"))
+            .AddPubSub("cleanup", (Calls c) => c.Items.Add("subscriber"))
             .AddJob("cleanup", (Calls c) => c.Items.Add("job")), RunJobArgs("cleanup"));
 
         Assert.AreEqual(MessagingJobRunner.ExitOk, await Run(app, "cleanup"));
@@ -114,17 +114,16 @@ public class AddJobTest
         Assert.AreEqual(MessagingJobRunner.ExitJobFailed, await Run(app, "cleanup"));
     }
 
-    // a MapJob and an AddJob job side by side: --run-job finds each by its own name
+    // two jobs side by side: --run-job runs only the one named
     [TestMethod]
-    public async Task RunJob_MapJobAndAddJob_RunsTheOneNamed()
+    public async Task RunJob_SeveralJobs_RunsTheOneNamed()
     {
         var (app, calls) = Map(m => m
-            .MapJob("TestDirectory", "Legacy", "0/5 * * * *", (Calls c) => c.Items.Add("legacy"))
-            .AddJob("cleanup", (Calls c) => c.Items.Add("cleanup")), RunJobArgs("Legacy"));
+            .AddJob("recalculate", (Calls c) => c.Items.Add("recalculate"))
+            .AddJob("cleanup", (Calls c) => c.Items.Add("cleanup")), RunJobArgs("cleanup"));
 
-        Assert.AreEqual(MessagingJobRunner.ExitOk, await Run(app, "Legacy"));
         Assert.AreEqual(MessagingJobRunner.ExitOk, await Run(app, "cleanup"));
-        CollectionAssert.AreEqual(new[] { "legacy", "cleanup" }, calls.Items);
+        CollectionAssert.AreEqual(new[] { "cleanup" }, calls.Items);
     }
 
     [TestMethod]
@@ -143,7 +142,7 @@ public class AddJobTest
         var app = BuildApp();
 
         var exception = Assert.ThrowsException<InvalidOperationException>(() =>
-            MessagingEndpoints.MapMessaging(app, m => m.AddJob("cleanup", ([FromServices] Forgotten _) => { }), "TEST", MessagingEndpoints.DefaultPort, ServerArgs));
+            MessagingEndpoints.MapMessaging(app, m => m.AddJob("cleanup", ([FromServices] Forgotten _) => { }), MessagingEndpoints.DefaultPort, ServerArgs));
 
         StringAssert.Contains(exception.Message, "/_job/cleanup");
     }

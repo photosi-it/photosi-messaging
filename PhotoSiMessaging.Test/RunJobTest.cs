@@ -1,6 +1,5 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
-using FluentValidation;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.AspNetCore.Http.Features;
@@ -11,13 +10,11 @@ using PhotoSiMessaging.Exceptions;
 
 namespace PhotoSiMessaging.Test;
 
-// `--run-job <Name>` runs a MapJob in-process on the app built by Program.cs, never started: the same endpoint the
-// sidecar would POST to, so DI, binding, validators and the 550/500 fault mapping behave as on the broker path.
+// `--run-job <name>` runs a job in-process on the app built by Program.cs, never started: DI scope, cancellation, exit
+// codes and the root span of a run. What AddJob registers is in AddJobTest.
 [TestClass]
 public class RunJobTest
 {
-    public record Totals(string[]? ReportTypes);
-
     private sealed class Calls
     {
         public List<string> Items { get; } = [];
@@ -29,14 +26,6 @@ public class RunJobTest
         public void Dispose() => calls.Items.Add("disposed");
     }
 
-    private sealed class TotalsValidator : AbstractValidator<Totals>
-    {
-        public TotalsValidator()
-        {
-            RuleFor(t => t.ReportTypes).NotEmpty();
-        }
-    }
-
     private static (WebApplication App, Calls Calls) BuildApp(Action<MessagingRouteBuilder> map)
     {
         var builder = WebApplication.CreateBuilder();
@@ -44,9 +33,8 @@ public class RunJobTest
         builder.Services.AddMessagingClient();
         builder.Services.AddSingleton<Calls>();
         builder.Services.AddScoped<ScopedProbe>();
-        builder.Services.AddScoped<TotalsValidator>();
         var app = builder.Build();
-        app.MapMessaging(map, consumerTag: "TEST");
+        MessagingEndpoints.MapMessaging(app, map, MessagingEndpoints.DefaultPort, ["app.dll", "--run-job", "any"]);
         return (app, app.Services.GetRequiredService<Calls>());
     }
 
@@ -57,65 +45,21 @@ public class RunJobTest
     public async Task RunJob_InvokesHandlerWithServicesFromAScope_ReturnsZero()
     {
         var (app, calls) = BuildApp(m =>
-            m.MapJob("TestDirectory", "Cleanup", "0/5 * * * *", (Calls c, ScopedProbe _) => c.Items.Add("ran")));
+            m.AddJob("cleanup", (Calls c, ScopedProbe _) => c.Items.Add("ran")));
 
-        var exitCode = await Run(app, "Cleanup");
+        var exitCode = await Run(app, "cleanup");
 
         Assert.AreEqual(MessagingJobRunner.ExitOk, exitCode);
         CollectionAssert.AreEqual(new[] { "ran", "disposed" }, calls.Items);
-    }
-
-    // the MapJob payload is the message body, as in the trigger message the CronJob publishes
-    [TestMethod]
-    public async Task RunJob_BindsPayloadAsBody()
-    {
-        var (app, calls) = BuildApp(m =>
-            m.MapJob("TestDirectory", "Recalculate", "0 3 * * *", (Totals t, Calls c) => c.Items.AddRange(t.ReportTypes!),
-                payload: new { ReportTypes = new[] { "Confirm" } }));
-
-        Assert.AreEqual(MessagingJobRunner.ExitOk, await Run(app, "Recalculate"));
-        CollectionAssert.AreEqual(new[] { "Confirm" }, calls.Items);
-    }
-
-    // no payload -> "{}", the body the CronJob curl sends: a handler taking a message still binds
-    [TestMethod]
-    public async Task RunJob_WithoutPayload_SendsEmptyObject()
-    {
-        var (app, calls) = BuildApp(m =>
-            m.MapJob("TestDirectory", "Recalculate", "0 3 * * *", (Totals t, Calls c) => c.Items.Add(t.ReportTypes is null ? "empty" : "set")));
-
-        Assert.AreEqual(MessagingJobRunner.ExitOk, await Run(app, "Recalculate"));
-        CollectionAssert.AreEqual(new[] { "empty" }, calls.Items);
-    }
-
-    [TestMethod]
-    public async Task RunJob_HandlerBaseException_ReturnsOne()
-    {
-        var (app, _) = BuildApp(m =>
-            m.MapJob("TestDirectory", "Cleanup", "0/5 * * * *", () => { throw new ObjectNotFoundException("nothing to clean"); }));
-
-        Assert.AreEqual(MessagingJobRunner.ExitJobFailed, await Run(app, "Cleanup"));
     }
 
     [TestMethod]
     public async Task RunJob_HandlerCrash_ReturnsOne()
     {
         var (app, _) = BuildApp(m =>
-            m.MapJob("TestDirectory", "Cleanup", "0/5 * * * *", () => { throw new InvalidOperationException("boom"); }));
+            m.AddJob("cleanup", () => { throw new InvalidOperationException("boom"); }));
 
-        Assert.AreEqual(MessagingJobRunner.ExitJobFailed, await Run(app, "Cleanup"));
-    }
-
-    // AddValidator chained on a MapJob applies to the CLI run too: the handler never sees an invalid payload
-    [TestMethod]
-    public async Task RunJob_ValidatorRejectsPayload_ReturnsOneWithoutCallingHandler()
-    {
-        var (app, calls) = BuildApp(m =>
-            m.MapJob("TestDirectory", "Recalculate", "0 3 * * *", (Totals _, Calls c) => c.Items.Add("ran"))
-                .AddValidator<TotalsValidator>());
-
-        Assert.AreEqual(MessagingJobRunner.ExitJobFailed, await Run(app, "Recalculate"));
-        Assert.AreEqual(0, calls.Items.Count);
+        Assert.AreEqual(MessagingJobRunner.ExitJobFailed, await Run(app, "cleanup"));
     }
 
     // SIGTERM / Ctrl+C cancel the token the handler receives
@@ -123,26 +67,26 @@ public class RunJobTest
     public async Task RunJob_Cancelled_ReturnsOne()
     {
         var (app, _) = BuildApp(m =>
-            m.MapJob("TestDirectory", "Slow", "0 3 * * *", (CancellationToken ct) => Task.Delay(Timeout.Infinite, ct)));
+            m.AddJob("slow", (CancellationToken ct) => Task.Delay(Timeout.Infinite, ct)));
         using var cancellation = new CancellationTokenSource(TimeSpan.FromMilliseconds(100));
 
-        var run = Run(app, "Slow", cancellation.Token);
+        var run = Run(app, "slow", cancellation.Token);
 
         Assert.AreSame(run, await Task.WhenAny(run, Task.Delay(TimeSpan.FromSeconds(10))), "the job ignored the cancellation");
         Assert.AreEqual(MessagingJobRunner.ExitJobFailed, await run);
     }
 
-    // only MapJob routes are runnable: a plain subscriber with that name is not a job
+    // only AddJob jobs are runnable: a plain subscriber with that name is not a job
     [DataTestMethod]
-    [DataRow("Missing")]
-    [DataRow("Notify")]
+    [DataRow("missing")]
+    [DataRow("notify")]
     [DataRow("")]
     public async Task RunJob_NotAJob_ReturnsTwoWithoutRunningAnything(string jobName)
     {
         var (app, calls) = BuildApp(m =>
         {
-            m.MapJob("TestDirectory", "Cleanup", "0/5 * * * *", (Calls c) => c.Items.Add("job"));
-            m.MapPubSub("TestDirectory", "Notify", (Calls c) => c.Items.Add("subscriber"));
+            m.AddJob("cleanup", (Calls c) => c.Items.Add("job"));
+            m.AddPubSub("notify", (Calls c) => c.Items.Add("subscriber"));
         });
 
         Assert.AreEqual(MessagingJobRunner.ExitUsage, await Run(app, jobName));
@@ -154,17 +98,17 @@ public class RunJobTest
     [TestMethod]
     public async Task RunJob_OpensRootActivity_CurrentInsideTheHandler()
     {
-        using var captured = new CapturedActivities("Traced");
+        using var captured = new CapturedActivities("traced");
         string? currentInHandler = null;
         var (app, _) = BuildApp(m =>
-            m.MapJob("TestDirectory", "Traced", "0 3 * * *", () => { currentInHandler = Activity.Current?.Source.Name; }));
+            m.AddJob("traced", () => { currentInHandler = Activity.Current?.Source.Name; }));
 
-        Assert.AreEqual(MessagingJobRunner.ExitOk, await Run(app, "Traced"));
+        Assert.AreEqual(MessagingJobRunner.ExitOk, await Run(app, "traced"));
 
         var activity = captured.Single();
         Assert.AreEqual("PhotoSiMessaging", currentInHandler);
         Assert.AreEqual("messaging.job", activity.GetTagItem("operation.name"));
-        Assert.AreEqual("TestDirectory/Traced", activity.GetTagItem("resource.name"));
+        Assert.AreEqual("traced", activity.GetTagItem("resource.name"));
         Assert.AreEqual(200, activity.GetTagItem("messaging.job.status"));
         Assert.AreEqual(ActivityStatusCode.Unset, activity.Status);
     }
@@ -173,11 +117,11 @@ public class RunJobTest
     [TestMethod]
     public async Task RunJob_HandlerCrash_MarksTheActivityWithTheExceptionText()
     {
-        using var captured = new CapturedActivities("TracedCrash");
+        using var captured = new CapturedActivities("traced-crash");
         var (app, _) = BuildApp(m =>
-            m.MapJob("TestDirectory", "TracedCrash", "0 3 * * *", () => { throw new InvalidOperationException("boom"); }));
+            m.AddJob("traced-crash", () => { throw new InvalidOperationException("boom"); }));
 
-        Assert.AreEqual(MessagingJobRunner.ExitJobFailed, await Run(app, "TracedCrash"));
+        Assert.AreEqual(MessagingJobRunner.ExitJobFailed, await Run(app, "traced-crash"));
 
         var activity = captured.Single();
         Assert.AreEqual(ActivityStatusCode.Error, activity.Status);
@@ -189,11 +133,11 @@ public class RunJobTest
     [TestMethod]
     public async Task RunJob_HandlerFault_MarksTheActivityWithTheFault()
     {
-        using var captured = new CapturedActivities("TracedFault");
+        using var captured = new CapturedActivities("traced-fault");
         var (app, _) = BuildApp(m =>
-            m.MapJob("TestDirectory", "TracedFault", "0 3 * * *", () => { throw new ObjectNotFoundException("nothing to clean"); }));
+            m.AddJob("traced-fault", () => { throw new ObjectNotFoundException("nothing to clean"); }));
 
-        Assert.AreEqual(MessagingJobRunner.ExitJobFailed, await Run(app, "TracedFault"));
+        Assert.AreEqual(MessagingJobRunner.ExitJobFailed, await Run(app, "traced-fault"));
 
         var activity = captured.Single();
         Assert.AreEqual(ActivityStatusCode.Error, activity.Status);

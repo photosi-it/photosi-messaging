@@ -3,7 +3,6 @@ using System.Runtime.InteropServices;
 using System.Text;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
-using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.Routing;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
@@ -11,9 +10,8 @@ using Microsoft.Extensions.Logging;
 
 namespace PhotoSiMessaging;
 
-// `--run-job <Name>`: runs one job in-process and exits, for a k8s Job or a shell. An AddJob job (the new flow: the
-// CronJob runs `--run-job <name>`) runs on its /_job/<name> route, mapped only in this process; a MapJob job on the
-// very pubSub endpoint the sidecar would POST its trigger message to. Either way the handler gets the same DI scope
+// `--run-job <name>`: runs one AddJob job in-process and exits, for a k8s Job (each CronJob of deployment.yml) or a
+// shell. The job runs on its /_job/<name> route, mapped only in this process, so its handler gets the same DI scope
 // (DbContext, IMessagingClient, ...), parameter binding and 550/500 fault mapping as a message. Nothing else starts:
 // no Kestrel, no hosted services, no /_init — nothing listens, nothing consumes.
 public static class MessagingJobRunner
@@ -111,14 +109,12 @@ public static class MessagingJobRunner
         var context = NewJobRequest(scope.ServiceProvider, job, cancellationToken);
 
         // started before the handler, so Activity.Current flows into it: the auto-instrumented spans become children
-        var resource = job.Resource;
-        using var activity = ActivitySource.StartActivity(resource);
+        using var activity = ActivitySource.StartActivity(job.Name);
         activity?.SetTag("operation.name", "messaging.job"); // Datadog: the span name (else "internal")
-        activity?.SetTag("resource.name", resource);
-        activity?.SetTag("messaging.job.directory", job.Directory); // MapJob only: null adds no tag
+        activity?.SetTag("resource.name", job.Name);
         activity?.SetTag("messaging.job.name", job.Name);
 
-        logger.LogInformation("Running job {Job}", resource);
+        logger.LogInformation("Running job {Job}", job.Name);
         var elapsed = Stopwatch.StartNew();
         try
         {
@@ -126,14 +122,14 @@ public static class MessagingJobRunner
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
-            logger.LogWarning("Job {Job} cancelled after {Elapsed}", resource, elapsed.Elapsed);
+            logger.LogWarning("Job {Job} cancelled after {Elapsed}", job.Name, elapsed.Elapsed);
             activity?.SetStatus(ActivityStatusCode.Error, "cancelled");
             return ExitJobFailed;
         }
         catch (Exception ex)
         {
             // what escapes the endpoint filters, e.g. a parameter that fails binding (a body an AddJob job doesn't get)
-            logger.LogError(ex, "Job {Job} crashed with {ExceptionType}", resource, ex.GetType().Name);
+            logger.LogError(ex, "Job {Job} crashed with {ExceptionType}", job.Name, ex.GetType().Name);
             activity?.AddException(ex);
             activity?.SetStatus(ActivityStatusCode.Error, $"{ex.GetType().Name}: {ex.Message}");
             return ExitJobFailed;
@@ -143,14 +139,14 @@ public static class MessagingJobRunner
         activity?.SetTag("messaging.job.status", status);
         if (status is >= 200 and < 300)
         {
-            logger.LogInformation("Job {Job} completed in {Elapsed}", resource, elapsed.Elapsed);
+            logger.LogInformation("Job {Job} completed in {Elapsed}", job.Name, elapsed.Elapsed);
             return ExitOk;
         }
 
         // the handler's exception, if any, is already logged by the MapMessaging filters (550 at its fault level,
         // 500 at Error): a 550 business fault is still a failed run for the k8s Job. The span gets what the filter
         // answered ("<Type>: <message>" or the 550 fault JSON), the same text the sidecar would park in a DMQ.
-        logger.LogError("Job {Job} failed with status {Status} after {Elapsed}", resource, status, elapsed.Elapsed);
+        logger.LogError("Job {Job} failed with status {Status} after {Elapsed}", job.Name, status, elapsed.Elapsed);
         activity?.SetStatus(ActivityStatusCode.Error, ResponseText(context));
         return ExitJobFailed;
     }
@@ -162,10 +158,8 @@ public static class MessagingJobRunner
         return text.Length > 0 ? text : $"status {context.Response.StatusCode}";
     }
 
-    // The request for the job: POST <url> on the messaging port. MapJob: the request the sidecar would send for the
-    // trigger message, the payload as the JSON body, "{}" without one (the body the pipeline's CronJob curl
-    // publishes). AddJob: no body, so a handler parameter bound from the body fails the run instead of getting an
-    // empty object.
+    // The request for the job: POST <url> on the messaging port, without a body: a handler parameter bound from the body
+    // fails the run instead of getting an empty object.
     private static DefaultHttpContext NewJobRequest(IServiceProvider services, JobEndpointMetadata job, CancellationToken cancellationToken)
     {
         var context = new DefaultHttpContext
@@ -178,15 +172,6 @@ public static class MessagingJobRunner
         context.Connection.LocalPort = job.Port;
         context.Request.Method = HttpMethods.Post;
         context.Request.Path = job.Url;
-        if (job.Body is not null)
-        {
-            var body = Encoding.UTF8.GetBytes(job.Body);
-            context.Request.ContentType = "application/json";
-            context.Request.ContentLength = body.Length;
-            context.Request.Body = new MemoryStream(body);
-            // Minimal API reads a [FromBody] parameter only when the server says the request can have a body
-            context.Features.Set<IHttpRequestBodyDetectionFeature>(new RequestWithBody());
-        }
 
         // kept: on a failure its text (the filter's fault answer) becomes the span's error message
         context.Response.Body = new MemoryStream();
@@ -205,10 +190,5 @@ public static class MessagingJobRunner
             Environment.ExitCode = ExitUsage;
             app.Lifetime.StopApplication();
         });
-    }
-
-    private sealed class RequestWithBody : IHttpRequestBodyDetectionFeature
-    {
-        public bool CanHaveBody => true;
     }
 }

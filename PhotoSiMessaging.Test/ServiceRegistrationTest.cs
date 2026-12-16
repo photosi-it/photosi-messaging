@@ -46,7 +46,7 @@ public class ServiceRegistrationTest
     private static InvalidOperationException MapExpectingFailure(Action<MessagingRouteBuilder> map, Action<IServiceCollection>? register = null)
     {
         var app = BuildApp(register);
-        return Assert.ThrowsException<InvalidOperationException>(() => app.MapMessaging(map, consumerTag: "TEST"));
+        return Assert.ThrowsException<InvalidOperationException>(() => app.MapMessaging(map));
     }
 
     [TestMethod]
@@ -55,37 +55,37 @@ public class ServiceRegistrationTest
         var app = BuildApp();
 
         app.MapMessaging(m => m
-            .MapRpc("TestDirectory", "Get", ([FromServices] Registered _, [FromServices] IMessagingClient __) => "ok")
+            .AddRpc("Get", ([FromServices] Registered _, [FromServices] IMessagingClient __) => "ok")
             .AddValidator<OrderValidator>()
-            .MapJob("TestDirectory", "Cleanup", "0/5 * * * *", ([FromServices] Registered _) => { }), consumerTag: "TEST");
+            .AddJob("cleanup", ([FromServices] Registered _) => { }));
     }
 
     [TestMethod]
     public void FromServicesNotRegistered_Throws_NamingRouteParameterAndType()
     {
-        var error = MapExpectingFailure(m => m.MapPubSub("TestDirectory", "OrderCreated", Handlers.Handle));
+        var error = MapExpectingFailure(m => m.AddPubSub("order-created", Handlers.Handle));
 
-        StringAssert.Contains(error.Message, "/api/pubSub/TestDirectory/OrderCreated: parameter forgotten needs PhotoSiMessaging.Test.ServiceRegistrationTest.Forgotten");
+        StringAssert.Contains(error.Message, "/pubsub/order-created: parameter forgotten needs PhotoSiMessaging.Test.ServiceRegistrationTest.Forgotten");
         Assert.IsFalse(error.Message.Contains("parameter registered"), error.Message);
         Assert.IsFalse(error.Message.Contains("parameter order"), "the message is bound from the body, not DI: " + error.Message);
     }
 
-    // --run-job runs a MapJob: it never gets to the handler
+    // checked in the service too, where the job has no route: a --run-job would never get to the handler
     [TestMethod]
-    public void MapJobServiceNotRegistered_Throws()
+    public void AddJobServiceNotRegistered_Throws()
     {
         var error = MapExpectingFailure(m =>
-            m.MapJob("TestDirectory", "Cleanup", "0/5 * * * *", ([FromServices] Forgotten _) => { }));
+            m.AddJob("cleanup", ([FromServices] Forgotten _) => { }));
 
-        StringAssert.Contains(error.Message, "/api/pubSub/TestDirectory/Cleanup: parameter _ needs");
+        StringAssert.Contains(error.Message, "/_job/cleanup: parameter _ needs");
     }
 
     [TestMethod]
     public void ValidatorNotRegistered_Throws()
     {
-        var error = MapExpectingFailure(m => m.MapRpc("TestDirectory", "Get", (Order o) => "ok").AddValidator<ForgottenValidator>());
+        var error = MapExpectingFailure(m => m.AddRpc("Get", (Order o) => "ok").AddValidator<ForgottenValidator>());
 
-        StringAssert.Contains(error.Message, "/api/rpc/TestDirectory/Get: AddValidator needs PhotoSiMessaging.Test.ServiceRegistrationTest.ForgottenValidator");
+        StringAssert.Contains(error.Message, "/rpc/get: AddValidator needs PhotoSiMessaging.Test.ServiceRegistrationTest.ForgottenValidator");
     }
 
     // one deploy, the whole list: not one missing registration per attempt
@@ -93,13 +93,13 @@ public class ServiceRegistrationTest
     public void SeveralMissing_ListedTogether()
     {
         var error = MapExpectingFailure(m => m
-            .MapRpc("TestDirectory", "Get", ([FromServices] Forgotten _) => "ok").AddValidator<ForgottenValidator>()
-            .MapPubSub("TestDirectory", "OrderCreated", Handlers.Handle));
+            .AddRpc("Get", ([FromServices] Forgotten _) => "ok").AddValidator<ForgottenValidator>()
+            .AddPubSub("order-created", Handlers.Handle));
 
         StringAssert.Contains(error.Message, "3 service(s)");
-        StringAssert.Contains(error.Message, "/api/rpc/TestDirectory/Get: parameter _");
-        StringAssert.Contains(error.Message, "/api/rpc/TestDirectory/Get: AddValidator");
-        StringAssert.Contains(error.Message, "/api/pubSub/TestDirectory/OrderCreated: parameter forgotten");
+        StringAssert.Contains(error.Message, "/rpc/get: parameter _");
+        StringAssert.Contains(error.Message, "/rpc/get: AddValidator");
+        StringAssert.Contains(error.Message, "/pubsub/order-created: parameter forgotten");
     }
 
     // Minimal API resolves these with GetService: missing is null, not an error
@@ -109,18 +109,18 @@ public class ServiceRegistrationTest
         var app = BuildApp();
 
         app.MapMessaging(m => m
-            .MapRpc("TestDirectory", "Nullable", ([FromServices] Forgotten? _) => "ok")
-            .MapRpc("TestDirectory", "Default", ([FromServices] Forgotten _ = null!) => "ok"), consumerTag: "TEST");
+            .AddRpc("Nullable", ([FromServices] Forgotten? _) => "ok")
+            .AddRpc("Default", ([FromServices] Forgotten _ = null!) => "ok"));
     }
 
     [TestMethod]
     public void KeyedServices_CheckedWithTheirKey()
     {
         var app = BuildApp(services => services.AddKeyedScoped<Registered>("live"));
-        app.MapMessaging(m => m.MapRpc("TestDirectory", "Live", ([FromKeyedServices("live")] Registered _) => "ok"), consumerTag: "TEST");
+        app.MapMessaging(m => m.AddRpc("Live", ([FromKeyedServices("live")] Registered _) => "ok"));
 
         var error = MapExpectingFailure(
-            m => m.MapRpc("TestDirectory", "Develop", ([FromKeyedServices("develop")] Registered _) => "ok"),
+            m => m.AddRpc("Develop", ([FromKeyedServices("develop")] Registered _) => "ok"),
             services => services.AddKeyedScoped<Registered>("live"));
         StringAssert.Contains(error.Message, "parameter _ needs PhotoSiMessaging.Test.ServiceRegistrationTest.Registered with key \"develop\"");
     }
@@ -130,9 +130,9 @@ public class ServiceRegistrationTest
     public void GenericServices_ResolvedThroughOpenGenericsAndNamedAsInCSharp()
     {
         var app = BuildApp();
-        app.MapMessaging(m => m.MapRpc("TestDirectory", "Logged", ([FromServices] ILogger<Order> _) => "ok"), consumerTag: "TEST");
+        app.MapMessaging(m => m.AddRpc("Logged", ([FromServices] ILogger<Order> _) => "ok"));
 
-        var error = MapExpectingFailure(m => m.MapRpc("TestDirectory", "Get", ([FromServices] IRepository<Order> _) => "ok"));
+        var error = MapExpectingFailure(m => m.AddRpc("Get", ([FromServices] IRepository<Order> _) => "ok"));
         StringAssert.Contains(error.Message, "needs PhotoSiMessaging.Test.ServiceRegistrationTest.IRepository<PhotoSiMessaging.Test.ServiceRegistrationTest.Order>");
     }
 }

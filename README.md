@@ -2,9 +2,10 @@
 
 Libreria ASP.NET (net10.0) per parlare col **sidecarmq** PhotoSi. Due mattoni indipendenti:
 
-- **`MapMessaging`** — superficie in ingresso: dichiari subscriber pub/sub e RPC con una riga
-  l'uno; route e contratto `/_init` (letto dal sidecar) derivano dalla stessa chiamata, quindi
-  non possono divergere. Serviti su una porta dedicata, esclusi da OpenAPI.
+- **`MapMessaging`** — superficie in ingresso: dichiari RPC, subscriber pub/sub e job con una riga
+  l'uno, con il nome che hanno in `deployment.yml`. Route e contratto `/_init` (letto dal sidecar)
+  derivano dalla stessa chiamata, quindi non possono divergere. Serviti su una porta dedicata,
+  esclusi da OpenAPI.
 - **`IMessagingClient`** — uscita: pubblichi eventi e fai RPC verso altri servizi passando dal
   bridge HTTP del sidecar (`SIDECAR_URI`, default `http://localhost:8005`).
 
@@ -85,10 +86,29 @@ ritentato (ritentare = rischiare un duplicato).
 ```csharp
 app.MapMessaging(messaging =>
 {
-    messaging.MapPubSub("CartServiceDirectory", "TestPubSub", TestPubSubSubscriber.Handle);
-    messaging.MapRpc("CartServiceDirectory", "TestRpc", TestRpcSubscriber.Handle);
+    messaging.AddRpc("GetTimestamp", GetTimestamp.Handle);      // rpc.endpoints in deployment.yml
+    messaging.AddPubSub("log-timestamp", LogTimestamp.Handle);  // pubsub.endpoints in deployment.yml
+    messaging.AddJob("cleanup", Cleanup.Handle);                // jobs in deployment.yml
 });
 ```
+
+Il codice dichiara solo il nome. Topic, code, prefetch, DMQ e schedule stanno in `deployment.yml`,
+alla radice del repository.
+
+- Nomi, gli stessi del file:
+  - RPC: lettere, cifre e `-`, prima una lettera;
+  - PubSub e job: come gli RPC, ma solo minuscole;
+  - univoci per tipo, senza distinguere maiuscole e minuscole. Un RPC, un PubSub e un job possono
+    avere lo stesso nome.
+- Rotte: `POST /rpc/<nome>` e `POST /pubsub/<nome>`, tutto minuscolo. **È un contratto**: il sidecar
+  le ricava dal nome in `messaging.yaml`.
+- Un PubSub può avere più topic sulla stessa coda. L'handler legge quello di provenienza da
+  `[FromHeader(Name = "X-Photosi-Topic")]`.
+- `GET /_init` elenca gli endpoint in `messages` (`name`, `type` `rpc` o `pubSub`, `url`).
+
+> **Serve un sidecar che legge `messaging.yaml`.** Quelli fino alla 1.0.1 ricavano topic e code da
+> `/_init`, che non li contiene più: il servizio diventerebbe ready senza ricevere i suoi messaggi.
+> I servizi non ancora migrati restano sulla 0.17.0, l'ultima con `MapRpc`, `MapPubSub` e `MapJob`.
 
 Ogni handler è un normale delegate minimal-API. Per l'RPC **il body della risposta HTTP è la
 reply** (serializzato camelCase, il default ASP.NET). Un handler — rpc **o pub/sub** — che
@@ -96,32 +116,22 @@ lancia una `BaseException` risponde automaticamente `550 + {ExceptionCode, ...}`
 il casing che tutti i client dell'ecosistema decodificano) e viene loggato secondo il suo
 `Level`, come faceva la runtime FaaS. Sull'RPC il chiamante riceve l'eccezione **tipizzata**,
 non un generico `SOMETHING_WENT_WRONG`; sul pub/sub il 550 dice al sidecar che è un esito di
-business: non conteggiato tra le function failure e mai parcheggiato nella DMQ (`createDmq`).
+business: non conteggiato tra le function failure e mai parcheggiato nella DMQ.
 Un'eccezione **non**-PMS risponde invece `500` con `<Tipo>: <messaggio>` nel body (sempre come
 la runtime FaaS): il sidecar lo copia nell'`errorDescription` della busta bad-message/DMQ — un
 500 ASP.NET nudo avrebbe il body vuoto e i messaggi parcheggiati sarebbero indiagnosticabili.
 Sentry riceve comunque l'eccezione completa (loggata a Error).
 
-`consumerTag` e `port` hanno default sensati (`SERVICE_NAME` in CONSTANT_CASE, 8081) ma sono
-sovrascrivibili. Occhio: il consumerTag finisce nei nomi delle code Solace — cambiarlo significa
-code nuove.
-
-`MapPubSub` accetta anche `createDmq: true` (solo pub/sub): il sidecar provisiona una coda
-`<nomeCoda>.DMQ` — 50 MB di spool, TTL messaggi 24h — e ci parcheggia una copia persistente
-di ogni messaggio fallito definitivamente (dopo i retry), pubblicandola sul topic
-`DMQ/<nomeCoda>`. Un consumer centrale (es. un logger verso Datadog) può sottoscrivere
-`DMQ/>` per osservare i fallimenti di tutta la flotta; il flusso globale `BadPubSubMessage`
-resta invariato.
+La porta di messaggistica è la 8081; si cambia con il parametro `port` di `MapMessaging`.
 
 ### Servizi da DI, controllati all'avvio
 
 I servizi che un handler prende dalla DI si risolvono solo quando arriva il messaggio.
 `MapMessaging` controlla quindi già all'avvio che siano registrati:
 
-- i parametri `[FromServices]` e `[FromKeyedServices]` degli handler di `MapPubSub`, `MapRpc`,
-  `MapJob` e `AddJob`, tranne gli opzionali (nullable o con un default: Minimal API passa
-  `null`). Quelli di `AddJob` anche nel servizio, dove il job non ha rotta: il pod del CronJob
-  costruisce lo stesso container;
+- i parametri `[FromServices]` e `[FromKeyedServices]` degli handler, tranne gli opzionali
+  (nullable o con un default: Minimal API passa `null`). Quelli di `AddJob` anche nel servizio,
+  dove il job non ha rotta: il pod del CronJob costruisce lo stesso container;
 - i validator di `AddValidator<T>()`.
 
 Se ne manca qualcuno lancia un'`InvalidOperationException` che li elenca tutti, con rotta e
@@ -131,12 +141,9 @@ parametro, e il servizio non parte:
 - un `--run-job` fallisce prima di eseguire il job.
 
 Il controllo non istanzia nulla (nessun DbContext, nessuna connessione): guarda solo se il tipo è
-registrato. Non gira nelle esecuzioni di `Program.cs` fatte dalla pipeline, dove mancano le env
-del pod e con loro le registrazioni che ne dipendono (es. Redis solo con `REDIS_CONFIGURATION`):
-
-- `--dump-jobs`;
-- la generazione OpenAPI in build (`-p:OpenApiGenerateDocumentsOnBuild=true`, stage
-  `openapi-document`).
+registrato. Non gira nella generazione OpenAPI in build (`-p:OpenApiGenerateDocumentsOnBuild=true`,
+stage `openapi-document`): lì mancano le env del pod e con loro le registrazioni che ne dipendono
+(es. Redis solo con `REDIS_CONFIGURATION`).
 
 Le dipendenze *dei* servizi registrati, cioè i loro costruttori, le controlla `ValidateOnBuild`
 di ASP.NET. È attivo di default solo con `ASPNETCORE_ENVIRONMENT=Development`, mentre i pod
@@ -150,13 +157,12 @@ builder.Host.UseDefaultServiceProvider(options =>
 });
 ```
 
-- `Build()` fallisce elencando i servizi non costruibili, anche in `--dump-jobs` e nella
-  generazione OpenAPI in build: una registrazione che dipende da una env assente in pipeline può
-  quindi rompere il deploy.
+- `Build()` fallisce elencando i servizi non costruibili, anche nella generazione OpenAPI in
+  build: una registrazione che dipende da una env assente in pipeline può quindi rompere il deploy.
 - `ValidateScopes` vale anche a runtime: risolvere uno scoped da `app.Services`, fuori da uno
   scope, lancia invece di restituire un'istanza mai rilasciata.
 
-## Job del nuovo flusso (`AddJob`)
+## Job schedulati (`AddJob`)
 
 ```csharp
 messaging.AddJob("cleanup", Cleanup.Handle);   // il nome di jobs.cleanup in deployment.yml
@@ -176,47 +182,30 @@ che avvia l'immagine del servizio con `--run-job <nome>` (vedi
   il run (exit code `1`) senza chiamare l'handler.
 - Niente `AddValidator` dopo `AddJob`: non c'è un messaggio da validare.
 
-## Job schedulati (`MapJob`)
-
-```csharp
-messaging.MapJob("CartServiceDirectory", "RecalculateTotals", "0 3 * * *", RecalculateTotals.Handle,
-    JobConcurrency.Forbid, payload: new { ReportTypes = new[] { "Confirm" } });
-```
-
-Un job è un subscriber pub/sub come gli altri, più una definizione (cron, concurrency, payload
-opzionale) che la pipeline di deploy legge con `dotnet <Servizio>.dll --dump-jobs`. Ogni job
-diventa un CronJob k8s `job-<nome-in-kebab>` che pubblica il messaggio di trigger: la coda lo
-consegna a **una sola** replica. Il nome del CronJob non può superare i 52 caratteri: oltre,
-`MapJob` lancia già all'avvio.
-
 ### Da riga di comando (`--run-job`)
 
-Un job di `AddJob`, o lo stesso handler di un `MapJob`, gira anche fuori dal broker, per
-esempio in un Job k8s o da shell. In `Program.cs`, al posto di `app.Run()`:
+Un job gira fuori dal broker, in un Job k8s o da shell. In `Program.cs`, al posto di `app.Run()`:
 
 ```csharp
 return await app.RunMessagingAsync();
 ```
 
-Senza argomenti il servizio parte come sempre. Con `--run-job <Nome>` (o `--run-job=<Nome>`)
+Senza argomenti il servizio parte come sempre. Con `--run-job <nome>` (o `--run-job=<nome>`)
 esegue quel job nel processo e restituisce l'exit code:
 
 ```
 dotnet CartService.dll --run-job cleanup
-dotnet CartService.dll --run-job RecalculateTotals
 ```
 
-- `AddJob`: chiama la rotta `/_job/<nome>`, mappata solo in questo processo, senza body.
-- `MapJob`: chiama lo stesso endpoint che chiamerebbe il sidecar. Il body è il `payload` del
-  `MapJob`, `{}` se assente: lo stesso che pubblica il CronJob.
-- In tutti e due i casi l'handler ha lo stesso scope DI (DbContext, `IMessagingClient`, ...), lo
-  stesso binding, gli stessi validator e la stessa gestione 550/500 di un messaggio.
+- Chiama la rotta `/_job/<nome>`, mappata solo in questo processo, senza body. L'handler ha lo
+  stesso scope DI (DbContext, `IMessagingClient`, ...), lo stesso binding e la stessa gestione
+  550/500 di un messaggio.
 - Non parte nient'altro: niente Kestrel, niente hosted service, niente `/_init`. Nessuna porta
   aperta, nessun messaggio consumato dalle code.
 - Exit code:
   - `0`: handler completato (2xx);
   - `1`: handler fallito (fault 550, eccezione, run annullato);
-  - `2`: nessun job (`AddJob` o `MapJob`) con quel nome.
+  - `2`: nessun job con quel nome.
 
   Un servizio che manca in DI ferma il processo già in `MapMessaging`, prima del job, con
   un'eccezione non gestita (exit code diverso da 0): vedi
@@ -234,12 +223,11 @@ Nel pod di un Job k8s:
   con `restartPolicy: Always`), altrimenti il Job non termina mai;
 - servono gli stessi env del Deployment (connection string, Redis, Sentry, ...);
 - per le tracce Datadog serve anche `DD_TRACE_OTEL_ENABLED=true`. Il run apre uno span radice
-  `messaging.job` (resource `<nome>` per `AddJob`, `<Directory>/<Nome>` per `MapJob`,
-  dall'`ActivitySource` `PhotoSiMessaging`) e
-  query e publish dell'handler ne diventano figli. Un run fallito marca lo span in errore con la
+  `messaging.job` (resource `<nome>`, dall'`ActivitySource` `PhotoSiMessaging`) e query e publish
+  dell'handler ne diventano figli. Un run fallito marca lo span in errore con la
   risposta del filtro (`<Tipo>: <messaggio>` o il fault 550). Senza la variabile manca la radice,
   e ogni query e ogni publish diventa una traccia a sé: qui mancano lo span del sidecar che
-  consuma il trigger (`sidecar.consume_pubsub`) e quello della richiesta ASP.NET;
+  consuma il messaggio (`sidecar.consume_pubsub`) e quello della richiesta ASP.NET;
 - le chiamate verso Solace fatte dal job finiscono nella stessa traccia, con quello che
   succede a valle:
   - RPC: il sidecar apre `sidecar.request`, figlio della chiamata HTTP dell'app; dall'altra
@@ -251,14 +239,10 @@ Nel pod di un Job k8s:
   `DD_SERVICE=sidecar:<servizio>`, `DD_ENV`. Senza, il contesto passa comunque e manca solo
   quello span.
 
-Per i `MapJob` la pipeline di oggi genera ancora CronJob che pubblicano il trigger; i CronJob
-che avviano `--run-job` arrivano con il generatore del nuovo flusso.
-
 ## Deployment
 
 Richiede il container `sidecarmq` nello stesso pod. Esponi **solo la porta pubblica** sul
 Service Kubernetes: gli endpoint di `MapMessaging` rispondono sulla porta di messaggistica
 (default 8081), che il sidecar chiama via `localhost` — restano irraggiungibili dall'esterno.
 
-Env richieste: `SIDECAR_URI` (bridge del sidecar, per il client) e `SERVICE_NAME` (consumerTag
-di default, per i subscriber).
+Env: `SIDECAR_URI`, il bridge del sidecar per il client (default `http://localhost:8005`).

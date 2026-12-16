@@ -15,37 +15,18 @@ using PhotoSiMessaging.Exceptions;
 
 namespace PhotoSiMessaging;
 
-// Broker surface consumed by sidecarmq (photosi-it/sidecarmq): at startup the sidecar calls
-// GET /_init, provisions the Solace queues/subscriptions from that contract, and delivers
-// messages by POSTing to the handler urls.
+// Broker surface consumed by sidecarmq (photosi-it/sidecarmq). What to consume is in deployment.yml (topics, queues,
+// prefetch, DMQ), which the sidecar reads as messaging.yaml: it delivers each message by POSTing to the endpoint's url,
+// and reads GET /_init once at startup, to check that the app exposes the endpoints of the file.
 
-// PrefetchCount applies only to pubSub queues (the sidecar ignores it for rpc): null = omitted from the JSON.
-// CreateDmq (pubSub only): true = the sidecar provisions a "<queueName>.DMQ" queue and points the
-// subscription queue's deadMsgQueue at it; null (rpc, or pubSub without the flag) so existing /_init
-// payloads stay byte-identical.
-internal record InitMessage(string ConsumerIdentifier, string Directory, string Name, int? PrefetchCount, string Type, string Url, bool? CreateDmq = null);
+// Type: "rpc" / "pubSub", the strings the sidecar switches on.
+internal record InitMessage(string Name, string Type, string Url);
 
 internal record InitResponse(List<InitMessage> Messages);
 
-// Maps 1:1 onto the k8s CronJob concurrencyPolicy.
-public enum JobConcurrency
-{
-    Allow,
-    Forbid,
-    Replace,
-}
-
-// A MapJob declaration: exported by --dump-jobs, materialized as a k8s CronJob by the deploy pipeline.
-internal sealed record JobDefinition(string Directory, string Name, string Cron, JobConcurrency Concurrency, string? Payload);
-
-// Endpoint metadata of a job's route, MapJob or AddJob: how `--run-job` (MessagingJobRunner) finds the job's
-// endpoint and builds the in-memory request the sidecar would have sent (url, body, messaging port).
-// Directory: MapJob only. Body: the MapJob payload, "{}" without one; null for AddJob, whose jobs take no payload.
-internal sealed record JobEndpointMetadata(string? Directory, string Name, string Url, int Port, string? Body)
-{
-    // name of the run's span and logs: "<Directory>/<Name>" for MapJob, the name alone for AddJob
-    public string Resource => Directory is null ? Name : $"{Directory}/{Name}";
-}
+// Endpoint metadata of a job's route: how `--run-job` (MessagingJobRunner) finds the job's endpoint and builds its
+// in-memory request (url, messaging port).
+internal sealed record JobEndpointMetadata(string Name, string Url, int Port);
 
 // An AddJob declaration: the job's name under `jobs` in deployment.yml and its handler. A route only in a
 // --run-job process (MessagingRouteBuilder.MapJobRoutes).
@@ -57,10 +38,8 @@ internal sealed record RouteServices(string Url, MethodInfo Handler, List<Type> 
 public class MessagingRouteBuilder
 {
     private readonly RouteGroupBuilder _group;
-    private readonly string _consumerTag;
     private readonly int _port;
     private readonly List<InitMessage> _messages = [];
-    private readonly List<JobDefinition> _jobs = [];
     private readonly List<RouteServices> _routes = [];
     private readonly List<JobRegistration> _jobRegistrations = [];
     private RouteHandlerBuilder? _lastRoute;
@@ -68,60 +47,48 @@ public class MessagingRouteBuilder
     // the job names of deployment.yml (`jobs.<name>`), and so of `--run-job <name>` and of the CronJobs
     private static readonly Regex JobName = new(@"^[a-z][a-z0-9-]*\z", RegexOptions.CultureInvariant);
 
-    internal MessagingRouteBuilder(RouteGroupBuilder group, string consumerTag, int port = MessagingEndpoints.DefaultPort)
+    // the endpoint names of deployment.yml: an rpc name is free, a pubSub one ends up in the queue name
+    private static readonly Regex RpcName = new(@"^[A-Za-z][A-Za-z0-9-]*\z", RegexOptions.CultureInvariant);
+    private static readonly Regex PubSubName = new(@"^[a-z][a-z0-9-]*\z", RegexOptions.CultureInvariant);
+
+    internal MessagingRouteBuilder(RouteGroupBuilder group, int port = MessagingEndpoints.DefaultPort)
     {
         _group = group;
-        _consumerTag = consumerTag;
         _port = port;
     }
 
     internal IReadOnlyList<InitMessage> Messages => _messages;
 
-    internal IReadOnlyList<JobDefinition> Jobs => _jobs;
-
     internal IReadOnlyList<JobRegistration> JobRegistrations => _jobRegistrations;
 
-    // createDmq: the sidecar also provisions a dead-message queue named "<queueName>.DMQ" and configures
-    // it as the subscription queue's deadMsgQueue on the broker (pubSub only: rpc is never dead-lettered).
-    public MessagingRouteBuilder MapPubSub(string directory, string name, Delegate handler, int prefetchCount = 10, bool createDmq = false)
+    // Rpc: the name under `rpc.endpoints` of a group in deployment.yml, on POST /rpc/<name>. The topics
+    // (`subscription`, `external-subscription`) and the queue are in the file. The HTTP response body is the RPC reply.
+    public MessagingRouteBuilder AddRpc(string name, Delegate handler)
     {
-        return Map("pubSub", directory, name, handler, prefetchCount, createDmq);
-    }
-
-    // the HTTP response body is the RPC reply
-    public MessagingRouteBuilder MapRpc(string directory, string name, Delegate handler)
-    {
-        return Map("rpc", directory, name, handler, prefetchCount: null);
-    }
-
-    // Scheduled job. The handler is a plain pubSub subscriber — the broker queue guarantees the
-    // tick runs on exactly ONE replica. The schedule itself lives in a k8s CronJob that publishes
-    // the trigger message: the deploy pipeline materializes/reconciles it from `--dump-jobs`
-    // (cron expression, concurrency policy and optional payload sent as the message body).
-    // The same handler also runs from the command line, outside the broker: `--run-job <Name>`
-    // (see MessagingJobRunner.RunMessagingAsync).
-    public MessagingRouteBuilder MapJob(string directory, string name, string cron, Delegate handler,
-        JobConcurrency concurrency = JobConcurrency.Forbid, object? payload = null)
-    {
-        // Il nome finisce nel CronJob k8s come "job-<kebab>", e k8s rifiuta i nomi CronJob oltre
-        // i 52 caratteri (il controller appende ~11 char al Job generato). La pipeline NON lo
-        // valida: il manifest invalido bloccherebbe in ArgoCD l'INTERA application del servizio,
-        // a pipeline verde. Meglio non partire proprio, col nome esatto nel messaggio.
-        var cronJobName = $"job-{MessagingEndpoints.ToKebabCase(name)}";
-        if (cronJobName.Length > 52)
+        ArgumentNullException.ThrowIfNull(name);
+        if (!RpcName.IsMatch(name))
         {
-            throw new ArgumentException($"MapJob {directory}/{name}: the k8s CronJob name \"{cronJobName}\" is {cronJobName.Length} characters, over the 52-character limit — shorten the job name.");
+            throw new ArgumentException($"AddRpc \"{name}\": an rpc name is letters, digits and '-', starting with a letter, as under `rpc.endpoints` in deployment.yml.", nameof(name));
         }
 
-        MapPubSub(directory, name, handler);
-        var job = new JobDefinition(directory, name, cron, concurrency,
-            payload is null ? null : JsonSerializer.Serialize(payload, JsonSerializerOptions.Web));
-        _jobs.Add(job);
-        _lastRoute!.WithMetadata(new JobEndpointMetadata(directory, name, _messages[^1].Url, _port, job.Payload ?? "{}"));
-        return this;
+        return Add(nameof(AddRpc), "rpc", name, handler);
     }
 
-    // Job of the new flow (deployment.yml): the schedule lives in the file under `jobs.<name>`, one k8s CronJob per
+    // Subscriber: the name under `pubsub.endpoints` of a group in deployment.yml, on POST /pubsub/<name>. One queue with
+    // all the topics of its `subscriptions`; prefetch, dmq and the rest are in the file too. The sidecar passes the
+    // topic a message came from in the X-Photosi-Topic header.
+    public MessagingRouteBuilder AddPubSub(string name, Delegate handler)
+    {
+        ArgumentNullException.ThrowIfNull(name);
+        if (!PubSubName.IsMatch(name))
+        {
+            throw new ArgumentException($"AddPubSub \"{name}\": a pubSub name is lowercase letters, digits and '-', starting with a letter, as under `pubsub.endpoints` in deployment.yml.", nameof(name));
+        }
+
+        return Add(nameof(AddPubSub), "pubSub", name, handler);
+    }
+
+    // Scheduled job: the schedule lives in deployment.yml under `jobs.<name>`, one k8s CronJob per
     // schedule, and each CronJob runs `--run-job <name>` in a pod of its own (MessagingJobRunner.RunMessagingAsync).
     // The service never exposes the job: no route on the messaging port, no /_init entry. Its route exists only in a
     // --run-job process, where no server listens, on /_job/<name>: never /pubsub/<name>, so the same handler can also
@@ -157,14 +124,14 @@ public class MessagingRouteBuilder
         {
             var url = JobUrl(job.Name);
             _group.MapPost(url, job.Handler)
-                .WithMetadata(new JobEndpointMetadata(Directory: null, Name: job.Name, Url: url, Port: _port, Body: null));
+                .WithMetadata(new JobEndpointMetadata(job.Name, url, _port));
         }
     }
 
     internal static string JobUrl(string name) => $"/_job/{name}";
 
     // Runs a FluentValidation validator (resolved from DI) on the inbound message BEFORE the handler.
-    // Chain it right after MapPubSub/MapRpc/MapJob — it applies to that last-mapped route. On failure it
+    // Chain it right after AddPubSub/AddRpc — it applies to that last-mapped route. On failure it
     // throws ValidationException (INVALID_MESSAGE): the MapMessaging filter turns it into a 550 fault,
     // rpc and pubSub alike. The service registers TValidator.
     public MessagingRouteBuilder AddValidator<TValidator>()
@@ -172,7 +139,7 @@ public class MessagingRouteBuilder
     {
         if (_lastRoute is null)
         {
-            throw new InvalidOperationException("AddValidator must be chained after MapPubSub/MapRpc/MapJob (an AddJob job has no message to validate).");
+            throw new InvalidOperationException("AddValidator must be chained after AddPubSub/AddRpc (an AddJob job has no message to validate).");
         }
 
         _routes[^1].Validators.Add(typeof(TValidator));
@@ -192,10 +159,17 @@ public class MessagingRouteBuilder
         return this;
     }
 
-    private MessagingRouteBuilder Map(string type, string directory, string name, Delegate handler, int? prefetchCount, bool createDmq = false)
+    private MessagingRouteBuilder Add(string method, string type, string name, Delegate handler)
     {
+        ArgumentNullException.ThrowIfNull(handler);
         // route and /_init entry come from the same call: they cannot diverge
-        var message = BuildInitMessage(_consumerTag, type, directory, name, prefetchCount, createDmq);
+        var message = new InitMessage(name, type, MessagingEndpoints.EndpointUrl(type, name));
+        // same url = same name ignoring case; an rpc and a pubSub may share a name
+        if (_messages.Find(other => other.Url == message.Url) is { } existing)
+        {
+            throw new ArgumentException($"{method} \"{name}\": \"{existing.Name}\" is already registered on {existing.Url}.", nameof(name));
+        }
+
         _lastRoute = _group.MapPost(message.Url, handler);
         _messages.Add(message);
         _routes.Add(new RouteServices(message.Url, handler.Method, []));
@@ -265,42 +239,34 @@ public class MessagingRouteBuilder
         var name = type.GetGenericTypeDefinition().FullName ?? type.Name;
         return $"{name[..name.IndexOf('`')].Replace('+', '.')}<{string.Join(", ", type.GetGenericArguments().Select(TypeName))}>";
     }
-
-    internal static InitMessage BuildInitMessage(string consumerTag, string type, string directory, string name, int? prefetchCount, bool createDmq = false)
-    {
-        return new InitMessage(
-            ConsumerIdentifier: $"{consumerTag}/{directory}/{name}",
-            Directory: directory,
-            Name: name,
-            PrefetchCount: prefetchCount,
-            Type: type, // strings the sidecar switches on: "pubSub" / "rpc"
-            Url: $"/api/{type}/{directory}/{name}",
-            CreateDmq: createDmq ? true : null);
-    }
 }
 
 public static class MessagingEndpoints
 {
     internal const int DefaultPort = 8081;
 
+    // CONTRACT with sidecarmq and the deployment generator: an endpoint of deployment.yml is served on
+    // POST /<rpc|pubsub>/<name>, all lowercase. The sidecar derives the url from the name in messaging.yaml, it doesn't
+    // read it from here: changing the rule breaks every service.
+    internal const string RpcRoute = "/rpc";
+    internal const string PubSubRoute = "/pubsub";
+
+    // type: "rpc" / "pubSub", as in /_init
+    internal static string EndpointUrl(string type, string name) =>
+        $"{(type == "rpc" ? RpcRoute : PubSubRoute)}/{name.ToLowerInvariant()}";
+
     // Maps the subscribers + GET /_init and registers the dedicated listener.
     // Everything is excluded from OpenAPI and answers only on the messaging port: expose only
     // the public port on the k8s Service and these routes stay reachable solely by the sidecar
     // over localhost.
-    //
-    // consumerTag: default = SERVICE_NAME (env, present in every deployment) in CONSTANT_CASE,
-    // e.g. "cart-service" -> "CART_SERVICE". It ends up in the Solace queue names: renaming it
-    // means new queues, so pass it explicitly if SERVICE_NAME can change.
-    public static void MapMessaging(this WebApplication app, Action<MessagingRouteBuilder> subscribers, string? consumerTag = null, int port = DefaultPort)
+    public static void MapMessaging(this WebApplication app, Action<MessagingRouteBuilder> subscribers, int port = DefaultPort)
     {
-        MapMessaging(app, subscribers, consumerTag, port, Environment.GetCommandLineArgs());
+        MapMessaging(app, subscribers, port, Environment.GetCommandLineArgs());
     }
 
-    // args: the process's command line (--dump-jobs, --run-job), a parameter for the tests
-    internal static void MapMessaging(WebApplication app, Action<MessagingRouteBuilder> subscribers, string? consumerTag, int port, IReadOnlyList<string> args)
+    // args: the process's command line (--run-job), a parameter for the tests
+    internal static void MapMessaging(WebApplication app, Action<MessagingRouteBuilder> subscribers, int port, IReadOnlyList<string> args)
     {
-        consumerTag ??= ToConstantCase(Environment.GetEnvironmentVariable("SERVICE_NAME") ?? app.Environment.ApplicationName);
-
         // app.Urls needs a real server: build-time OpenAPI generation (GetDocument) and TestServer have none, and
         // app.Urls throws there. No server addresses = nothing to listen on, so the port is simply not added.
         app.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()?.Addresses.Add($"http://0.0.0.0:{port}");
@@ -317,8 +283,8 @@ public static class MessagingEndpoints
                 await next(context);
             }
             catch (BadHttpRequestException ex) when (
-                context.Request.Path.StartsWithSegments("/api/rpc") ||
-                context.Request.Path.StartsWithSegments("/api/pubSub"))
+                context.Request.Path.StartsWithSegments(RpcRoute) ||
+                context.Request.Path.StartsWithSegments(PubSubRoute))
             {
                 var fault = new Exceptions.ValidationException(ex.InnerException?.Message ?? ex.Message, ex);
                 context.RequestServices.GetRequiredService<ILoggerFactory>()
@@ -354,7 +320,7 @@ public static class MessagingEndpoints
         // mirroring the FaaS main-runtime (ServerLifecycle: any exception carrying a PmsResponse
         // -> 550, whatever the trigger). On pubSub the sidecar reads the 550 as a business
         // outcome: bad-messaged + acked, excluded from function_failures_total and never parked
-        // in the createDmq DMQ.
+        // in the DMQ.
         group.AddEndpointFilter(async (context, next) =>
         {
             try
@@ -389,17 +355,8 @@ public static class MessagingEndpoints
             }
         });
 
-        var builder = new MessagingRouteBuilder(group, consumerTag, port);
+        var builder = new MessagingRouteBuilder(group, port);
         subscribers(builder);
-
-        // CLI contract for the deploy pipeline: `dotnet <Service>.dll --dump-jobs` prints the
-        // declared jobs as JSON and exits, so the pipeline can materialize/reconcile the k8s
-        // CronJobs that publish each job's trigger message.
-        if (args.Contains("--dump-jobs"))
-        {
-            Console.WriteLine(SerializeJobs(builder.Jobs));
-            Environment.Exit(0);
-        }
 
         // `--run-job <Name>`: this process runs one job and never serves (RunMessagingAsync). Only here the AddJob
         // jobs get their routes, which the service never exposes.
@@ -410,9 +367,9 @@ public static class MessagingEndpoints
         }
 
         // Stops the pod at startup (a rollout that never goes ready) and a --run-job before the job runs. Not in the
-        // pipeline's runs of Program.cs, without the pod's env and so without the registrations depending on it
-        // (e.g. Redis only with REDIS_CONFIGURATION): --dump-jobs has exited above, and build-time OpenAPI
-        // generation (the openapi-document stage) needs only the routes.
+        // pipeline's build-time OpenAPI generation (the openapi-document stage): it runs Program.cs without the pod's
+        // env, so without the registrations depending on it (e.g. Redis only with REDIS_CONFIGURATION), and needs only
+        // the routes.
         var unregistered = IsGeneratingOpenApiDocument() ? [] : builder.FindUnregisteredServices(app.Services);
         if (unregistered.Count > 0)
         {
@@ -436,24 +393,6 @@ public static class MessagingEndpoints
     // (Microsoft.Extensions.ApiDescription.Server): the check ASP.NET's docs suggest for that run.
     private static bool IsGeneratingOpenApiDocument() =>
         Assembly.GetEntryAssembly()?.GetName().Name == "GetDocument.Insider";
-
-    // Stable JSON contract consumed by the deploy pipeline (--dump-jobs). topic is the exact
-    // Solace destination the CronJob curl publishes to.
-    internal static string SerializeJobs(IReadOnlyList<JobDefinition> jobs)
-    {
-        return JsonSerializer.Serialize(new
-        {
-            jobs = jobs.Select(job => new
-            {
-                directory = job.Directory,
-                name = job.Name,
-                cron = job.Cron,
-                concurrency = job.Concurrency.ToString(),
-                topic = $"PhotosiMessage.{job.Directory}:Message.{job.Name}",
-                payload = job.Payload is null ? (JsonElement?)null : JsonSerializer.Deserialize<JsonElement>(job.Payload),
-            }),
-        });
-    }
 
     // Validate a message with its FluentValidation validator; on failure raise the INVALID_MESSAGE fault
     // with each error under Data + a JSON Detail ("{ErrorCode} on {PropertyName}": "{message}"), so the
@@ -500,53 +439,4 @@ public static class MessagingEndpoints
         Level.Fatal => LogLevel.Critical,
         _ => LogLevel.Error,
     };
-
-    // Specchio ESATTO della kebab-izzazione della pipeline (`sed 's/\([A-Z]\)/-\1/g;s/^-//' | tr A-Z a-z`):
-    // un trattino prima di OGNI maiuscola (consecutive comprese), poi tutto minuscolo.
-    // "ProcessReadyToPickupOrders" -> "process-ready-to-pickup-orders"
-    internal static string ToKebabCase(string source)
-    {
-        var result = new System.Text.StringBuilder(source.Length + source.Length / 2);
-        foreach (var c in source)
-        {
-            if (char.IsUpper(c) && result.Length > 0)
-            {
-                result.Append('-');
-            }
-
-            result.Append(char.ToLowerInvariant(c));
-        }
-
-        return result.ToString();
-    }
-
-    // "cart-service" / "CartService" / "cart service" -> "CART_SERVICE"
-    internal static string ToConstantCase(string source)
-    {
-        var result = new System.Text.StringBuilder(source.Length + source.Length / 2);
-
-        for (var i = 0; i < source.Length; i++)
-        {
-            var c = source[i];
-
-            if (c is '-' or ' ' or '_')
-            {
-                if (result.Length > 0 && result[^1] != '_')
-                {
-                    result.Append('_');
-                }
-
-                continue;
-            }
-
-            if (char.IsUpper(c) && i > 0 && (char.IsLower(source[i - 1]) || char.IsDigit(source[i - 1])) && result.Length > 0 && result[^1] != '_')
-            {
-                result.Append('_');
-            }
-
-            result.Append(char.ToUpperInvariant(c));
-        }
-
-        return result.ToString();
-    }
 }

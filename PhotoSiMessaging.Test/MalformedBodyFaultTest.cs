@@ -35,13 +35,13 @@ public class MalformedBodyFaultTest
         var app = builder.Build();
         app.MapMessaging(m =>
         {
-            m.MapRpc("TestDir", "Echo", (EchoRequest r) => new { r.Value });
-            m.MapPubSub("TestDir", "Notify", (EchoRequest _) => { });
-            m.MapRpc("TestDir", "EchoBoom", (EchoRequest _) => { throw new ObjectNotFoundException("echo 42 not found"); });
-            m.MapPubSub("TestDir", "NotifyBoom", (EchoRequest _) => { throw new ObjectNotFoundException("notify 42 not found"); });
-            m.MapPubSub("TestDir", "NotifyCrash", (EchoRequest _) => { throw new InvalidOperationException("Sequence contains more than one element"); });
-            m.MapPubSub("TestDir", "NotifyTimeout", (EchoRequest _) => { throw new TaskCanceledException("The request was canceled due to the configured HttpClient.Timeout of 100 seconds elapsing."); });
-        }, consumerTag: "TEST", port: port); // app.Urls := [:port] => Kestrel binds only this port
+            m.AddRpc("Echo", (EchoRequest r) => new { r.Value });
+            m.AddPubSub("notify", (EchoRequest _) => { });
+            m.AddRpc("EchoBoom", (EchoRequest _) => { throw new ObjectNotFoundException("echo 42 not found"); });
+            m.AddPubSub("notify-boom", (EchoRequest _) => { throw new ObjectNotFoundException("notify 42 not found"); });
+            m.AddPubSub("notify-crash", (EchoRequest _) => { throw new InvalidOperationException("Sequence contains more than one element"); });
+            m.AddPubSub("notify-timeout", (EchoRequest _) => { throw new TaskCanceledException("The request was canceled due to the configured HttpClient.Timeout of 100 seconds elapsing."); });
+        }, port: port); // app.Urls := [:port] => Kestrel binds only this port
         await app.StartAsync();
         return app;
     }
@@ -56,7 +56,7 @@ public class MalformedBodyFaultTest
         try
         {
             using var client = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{port}") };
-            var resp = await client.PostAsync("/api/rpc/TestDir/Echo", Json("""{"value":-1}""")); // -1 can't bind to ushort
+            var resp = await client.PostAsync("/rpc/echo", Json("""{"value":-1}""")); // -1 can't bind to ushort
 
             Assert.AreEqual(550, (int)resp.StatusCode);
             var fault = await resp.Content.ReadAsStringAsync();
@@ -78,7 +78,7 @@ public class MalformedBodyFaultTest
         try
         {
             using var client = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{port}") };
-            var resp = await client.PostAsync("/api/pubSub/TestDir/Notify", Json("""{"value":-1}"""));
+            var resp = await client.PostAsync("/pubsub/notify", Json("""{"value":-1}"""));
 
             Assert.AreEqual(550, (int)resp.StatusCode);
             StringAssert.Contains(await resp.Content.ReadAsStringAsync(), "\"ExceptionCode\":\"INVALID_MESSAGE\"");
@@ -101,7 +101,7 @@ public class MalformedBodyFaultTest
         try
         {
             using var client = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{port}") };
-            var resp = await client.PostAsync("/api/rpc/TestDir/EchoBoom", Json("""{"value":5}"""));
+            var resp = await client.PostAsync("/rpc/echoboom", Json("""{"value":5}"""));
 
             Assert.AreEqual(550, (int)resp.StatusCode);
             StringAssert.Contains(await resp.Content.ReadAsStringAsync(), "\"ExceptionCode\":\"OBJECT_NOT_FOUND\"");
@@ -121,7 +121,7 @@ public class MalformedBodyFaultTest
         try
         {
             using var client = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{port}") };
-            var resp = await client.PostAsync("/api/pubSub/TestDir/NotifyBoom", Json("""{"value":5}"""));
+            var resp = await client.PostAsync("/pubsub/notify-boom", Json("""{"value":5}"""));
 
             Assert.AreEqual(550, (int)resp.StatusCode);
             StringAssert.Contains(await resp.Content.ReadAsStringAsync(), "\"ExceptionCode\":\"OBJECT_NOT_FOUND\"");
@@ -144,7 +144,7 @@ public class MalformedBodyFaultTest
         try
         {
             using var client = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{port}") };
-            var resp = await client.PostAsync("/api/pubSub/TestDir/NotifyCrash", Json("""{"value":5}"""));
+            var resp = await client.PostAsync("/pubsub/notify-crash", Json("""{"value":5}"""));
 
             Assert.AreEqual(500, (int)resp.StatusCode);
             StringAssert.Contains(await resp.Content.ReadAsStringAsync(), "InvalidOperationException: Sequence contains more than one element");
@@ -166,7 +166,7 @@ public class MalformedBodyFaultTest
         try
         {
             using var client = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{port}") };
-            var resp = await client.PostAsync("/api/pubSub/TestDir/NotifyTimeout", Json("""{"value":5}"""));
+            var resp = await client.PostAsync("/pubsub/notify-timeout", Json("""{"value":5}"""));
 
             Assert.AreEqual(500, (int)resp.StatusCode);
             StringAssert.Contains(await resp.Content.ReadAsStringAsync(), "TaskCanceledException: The request was canceled");
@@ -186,7 +186,7 @@ public class MalformedBodyFaultTest
         try
         {
             using var client = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{port}") };
-            var resp = await client.PostAsync("/api/rpc/TestDir/Echo", Json("""{"value":5}"""));
+            var resp = await client.PostAsync("/rpc/echo", Json("""{"value":5}"""));
 
             Assert.AreEqual(HttpStatusCode.OK, resp.StatusCode);
             StringAssert.Contains(await resp.Content.ReadAsStringAsync(), "\"value\":5");
