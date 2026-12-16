@@ -3,6 +3,7 @@ using Microsoft.AspNetCore.Hosting.Server;
 using System.Reflection;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
 using FluentValidation;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
@@ -37,9 +38,18 @@ public enum JobConcurrency
 // A MapJob declaration: exported by --dump-jobs, materialized as a k8s CronJob by the deploy pipeline.
 internal sealed record JobDefinition(string Directory, string Name, string Cron, JobConcurrency Concurrency, string? Payload);
 
-// Endpoint metadata of a MapJob route: how `--run-job` (MessagingJobRunner) finds the job's endpoint and
-// builds the in-memory request the sidecar would have sent (url, payload body, messaging port).
-internal sealed record JobEndpointMetadata(JobDefinition Job, string Url, int Port);
+// Endpoint metadata of a job's route, MapJob or AddJob: how `--run-job` (MessagingJobRunner) finds the job's
+// endpoint and builds the in-memory request the sidecar would have sent (url, body, messaging port).
+// Directory: MapJob only. Body: the MapJob payload, "{}" without one; null for AddJob, whose jobs take no payload.
+internal sealed record JobEndpointMetadata(string? Directory, string Name, string Url, int Port, string? Body)
+{
+    // name of the run's span and logs: "<Directory>/<Name>" for MapJob, the name alone for AddJob
+    public string Resource => Directory is null ? Name : $"{Directory}/{Name}";
+}
+
+// An AddJob declaration: the job's name under `jobs` in deployment.yml and its handler. A route only in a
+// --run-job process (MessagingRouteBuilder.MapJobRoutes).
+internal sealed record JobRegistration(string Name, Delegate Handler);
 
 // What a route takes from DI, checked against the container by MapMessaging (FindUnregisteredServices).
 internal sealed record RouteServices(string Url, MethodInfo Handler, List<Type> Validators);
@@ -52,7 +62,11 @@ public class MessagingRouteBuilder
     private readonly List<InitMessage> _messages = [];
     private readonly List<JobDefinition> _jobs = [];
     private readonly List<RouteServices> _routes = [];
+    private readonly List<JobRegistration> _jobRegistrations = [];
     private RouteHandlerBuilder? _lastRoute;
+
+    // the job names of deployment.yml (`jobs.<name>`), and so of `--run-job <name>` and of the CronJobs
+    private static readonly Regex JobName = new(@"^[a-z][a-z0-9-]*\z", RegexOptions.CultureInvariant);
 
     internal MessagingRouteBuilder(RouteGroupBuilder group, string consumerTag, int port = MessagingEndpoints.DefaultPort)
     {
@@ -64,6 +78,8 @@ public class MessagingRouteBuilder
     internal IReadOnlyList<InitMessage> Messages => _messages;
 
     internal IReadOnlyList<JobDefinition> Jobs => _jobs;
+
+    internal IReadOnlyList<JobRegistration> JobRegistrations => _jobRegistrations;
 
     // createDmq: the sidecar also provisions a dead-message queue named "<queueName>.DMQ" and configures
     // it as the subscription queue's deadMsgQueue on the broker (pubSub only: rpc is never dead-lettered).
@@ -101,9 +117,51 @@ public class MessagingRouteBuilder
         var job = new JobDefinition(directory, name, cron, concurrency,
             payload is null ? null : JsonSerializer.Serialize(payload, JsonSerializerOptions.Web));
         _jobs.Add(job);
-        _lastRoute!.WithMetadata(new JobEndpointMetadata(job, _messages[^1].Url, _port));
+        _lastRoute!.WithMetadata(new JobEndpointMetadata(directory, name, _messages[^1].Url, _port, job.Payload ?? "{}"));
         return this;
     }
+
+    // Job of the new flow (deployment.yml): the schedule lives in the file under `jobs.<name>`, one k8s CronJob per
+    // schedule, and each CronJob runs `--run-job <name>` in a pod of its own (MessagingJobRunner.RunMessagingAsync).
+    // The service never exposes the job: no route on the messaging port, no /_init entry. Its route exists only in a
+    // --run-job process, where no server listens, on /_job/<name>: never /pubsub/<name>, so the same handler can also
+    // be a pubSub subscriber with the same name (the job started by a message). No payload: a handler parameter
+    // bound from the body fails the run.
+    public MessagingRouteBuilder AddJob(string name, Delegate handler)
+    {
+        ArgumentNullException.ThrowIfNull(name);
+        ArgumentNullException.ThrowIfNull(handler);
+        if (!JobName.IsMatch(name))
+        {
+            throw new ArgumentException($"AddJob \"{name}\": a job name is lowercase letters, digits and '-', starting with a letter, as under `jobs` in deployment.yml.", nameof(name));
+        }
+
+        if (_jobRegistrations.Any(job => job.Name == name))
+        {
+            throw new ArgumentException($"AddJob \"{name}\": the job is already registered.", nameof(name));
+        }
+
+        _jobRegistrations.Add(new JobRegistration(name, handler));
+        // its DI services are checked at startup in the service too: the CronJob's pod builds the same container
+        _routes.Add(new RouteServices(JobUrl(name), handler.Method, []));
+        // nothing to chain AddValidator to: a job has no message
+        _lastRoute = null;
+        return this;
+    }
+
+    // --run-job only (MapMessaging): the AddJob handlers become routes of the messaging group, with its filters (the
+    // 550/500 fault mapping), and the runner finds them through their metadata.
+    internal void MapJobRoutes()
+    {
+        foreach (var job in _jobRegistrations)
+        {
+            var url = JobUrl(job.Name);
+            _group.MapPost(url, job.Handler)
+                .WithMetadata(new JobEndpointMetadata(Directory: null, Name: job.Name, Url: url, Port: _port, Body: null));
+        }
+    }
+
+    internal static string JobUrl(string name) => $"/_job/{name}";
 
     // Runs a FluentValidation validator (resolved from DI) on the inbound message BEFORE the handler.
     // Chain it right after MapPubSub/MapRpc/MapJob — it applies to that last-mapped route. On failure it
@@ -114,7 +172,7 @@ public class MessagingRouteBuilder
     {
         if (_lastRoute is null)
         {
-            throw new InvalidOperationException("AddValidator must be chained after MapPubSub/MapRpc/MapJob.");
+            throw new InvalidOperationException("AddValidator must be chained after MapPubSub/MapRpc/MapJob (an AddJob job has no message to validate).");
         }
 
         _routes[^1].Validators.Add(typeof(TValidator));
@@ -235,6 +293,12 @@ public static class MessagingEndpoints
     // means new queues, so pass it explicitly if SERVICE_NAME can change.
     public static void MapMessaging(this WebApplication app, Action<MessagingRouteBuilder> subscribers, string? consumerTag = null, int port = DefaultPort)
     {
+        MapMessaging(app, subscribers, consumerTag, port, Environment.GetCommandLineArgs());
+    }
+
+    // args: the process's command line (--dump-jobs, --run-job), a parameter for the tests
+    internal static void MapMessaging(WebApplication app, Action<MessagingRouteBuilder> subscribers, string? consumerTag, int port, IReadOnlyList<string> args)
+    {
         consumerTag ??= ToConstantCase(Environment.GetEnvironmentVariable("SERVICE_NAME") ?? app.Environment.ApplicationName);
 
         // app.Urls needs a real server: build-time OpenAPI generation (GetDocument) and TestServer have none, and
@@ -331,10 +395,18 @@ public static class MessagingEndpoints
         // CLI contract for the deploy pipeline: `dotnet <Service>.dll --dump-jobs` prints the
         // declared jobs as JSON and exits, so the pipeline can materialize/reconcile the k8s
         // CronJobs that publish each job's trigger message.
-        if (Environment.GetCommandLineArgs().Contains("--dump-jobs"))
+        if (args.Contains("--dump-jobs"))
         {
             Console.WriteLine(SerializeJobs(builder.Jobs));
             Environment.Exit(0);
+        }
+
+        // `--run-job <Name>`: this process runs one job and never serves (RunMessagingAsync). Only here the AddJob
+        // jobs get their routes, which the service never exposes.
+        var runJob = MessagingJobRunner.GetRunJobName(args) is not null;
+        if (runJob)
+        {
+            builder.MapJobRoutes();
         }
 
         // Stops the pod at startup (a rollout that never goes ready) and a --run-job before the job runs. Not in the
@@ -351,7 +423,7 @@ public static class MessagingEndpoints
 
         // `--run-job <Name>` runs in RunMessagingAsync and never starts the app: if it starts anyway, Program.cs
         // is still on app.Run() — stop instead of serving forever under a k8s Job.
-        if (MessagingJobRunner.GetRunJobName(Environment.GetCommandLineArgs()) is not null)
+        if (runJob)
         {
             MessagingJobRunner.StopOnStartup(app);
         }

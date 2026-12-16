@@ -11,10 +11,11 @@ using Microsoft.Extensions.Logging;
 
 namespace PhotoSiMessaging;
 
-// `--run-job <Name>`: runs one MapJob in-process and exits, for a k8s Job or a shell, instead of waiting for the
-// trigger message the CronJob publishes. It invokes the very endpoint the sidecar would POST to, so the handler
-// gets the same DI scope (DbContext, IMessagingClient, ...), parameter binding, validators and 550/500 fault
-// mapping. Nothing else starts: no Kestrel, no hosted services, no /_init — nothing listens, nothing consumes.
+// `--run-job <Name>`: runs one job in-process and exits, for a k8s Job or a shell. An AddJob job (the new flow: the
+// CronJob runs `--run-job <name>`) runs on its /_job/<name> route, mapped only in this process; a MapJob job on the
+// very pubSub endpoint the sidecar would POST its trigger message to. Either way the handler gets the same DI scope
+// (DbContext, IMessagingClient, ...), parameter binding and 550/500 fault mapping as a message. Nothing else starts:
+// no Kestrel, no hosted services, no /_init — nothing listens, nothing consumes.
 public static class MessagingJobRunner
 {
     internal const int ExitOk = 0;
@@ -95,29 +96,29 @@ public static class MessagingJobRunner
             .Select(endpoint => (Endpoint: endpoint, Metadata: endpoint.Metadata.GetMetadata<JobEndpointMetadata>()))
             .Where(job => job.Metadata is not null)
             .ToList();
-        var matches = jobs.Where(job => job.Metadata!.Job.Name == jobName).ToList();
+        var matches = jobs.Where(job => job.Metadata!.Name == jobName).ToList();
         if (matches.Count != 1)
         {
-            logger.LogCritical("--run-job {Job}: {Count} MapJob declarations with that name, expected one. Declared jobs: {Jobs}",
-                jobName, matches.Count, string.Join(", ", jobs.Select(job => job.Metadata!.Job.Name)));
+            logger.LogCritical("--run-job {Job}: {Count} jobs with that name, expected one. Declared jobs: {Jobs}",
+                jobName, matches.Count, string.Join(", ", jobs.Select(job => job.Metadata!.Name)));
             return ExitUsage;
         }
 
         var (endpoint, metadata) = matches[0];
-        var job = metadata!.Job;
+        var job = metadata!;
 
         await using var scope = app.Services.CreateAsyncScope();
-        var context = NewJobRequest(scope.ServiceProvider, metadata, cancellationToken);
+        var context = NewJobRequest(scope.ServiceProvider, job, cancellationToken);
 
         // started before the handler, so Activity.Current flows into it: the auto-instrumented spans become children
-        var resource = $"{job.Directory}/{job.Name}";
+        var resource = job.Resource;
         using var activity = ActivitySource.StartActivity(resource);
         activity?.SetTag("operation.name", "messaging.job"); // Datadog: the span name (else "internal")
         activity?.SetTag("resource.name", resource);
-        activity?.SetTag("messaging.job.directory", job.Directory);
+        activity?.SetTag("messaging.job.directory", job.Directory); // MapJob only: null adds no tag
         activity?.SetTag("messaging.job.name", job.Name);
 
-        logger.LogInformation("Running job {Directory}/{Job}", job.Directory, job.Name);
+        logger.LogInformation("Running job {Job}", resource);
         var elapsed = Stopwatch.StartNew();
         try
         {
@@ -125,14 +126,14 @@ public static class MessagingJobRunner
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
-            logger.LogWarning("Job {Directory}/{Job} cancelled after {Elapsed}", job.Directory, job.Name, elapsed.Elapsed);
+            logger.LogWarning("Job {Job} cancelled after {Elapsed}", resource, elapsed.Elapsed);
             activity?.SetStatus(ActivityStatusCode.Error, "cancelled");
             return ExitJobFailed;
         }
         catch (Exception ex)
         {
-            // what escapes the endpoint filters, e.g. a payload that fails parameter binding
-            logger.LogError(ex, "Job {Directory}/{Job} crashed with {ExceptionType}", job.Directory, job.Name, ex.GetType().Name);
+            // what escapes the endpoint filters, e.g. a parameter that fails binding (a body an AddJob job doesn't get)
+            logger.LogError(ex, "Job {Job} crashed with {ExceptionType}", resource, ex.GetType().Name);
             activity?.AddException(ex);
             activity?.SetStatus(ActivityStatusCode.Error, $"{ex.GetType().Name}: {ex.Message}");
             return ExitJobFailed;
@@ -142,14 +143,14 @@ public static class MessagingJobRunner
         activity?.SetTag("messaging.job.status", status);
         if (status is >= 200 and < 300)
         {
-            logger.LogInformation("Job {Directory}/{Job} completed in {Elapsed}", job.Directory, job.Name, elapsed.Elapsed);
+            logger.LogInformation("Job {Job} completed in {Elapsed}", resource, elapsed.Elapsed);
             return ExitOk;
         }
 
         // the handler's exception, if any, is already logged by the MapMessaging filters (550 at its fault level,
         // 500 at Error): a 550 business fault is still a failed run for the k8s Job. The span gets what the filter
         // answered ("<Type>: <message>" or the 550 fault JSON), the same text the sidecar would park in a DMQ.
-        logger.LogError("Job {Directory}/{Job} failed with status {Status} after {Elapsed}", job.Directory, job.Name, status, elapsed.Elapsed);
+        logger.LogError("Job {Job} failed with status {Status} after {Elapsed}", resource, status, elapsed.Elapsed);
         activity?.SetStatus(ActivityStatusCode.Error, ResponseText(context));
         return ExitJobFailed;
     }
@@ -161,11 +162,12 @@ public static class MessagingJobRunner
         return text.Length > 0 ? text : $"status {context.Response.StatusCode}";
     }
 
-    // The request the sidecar would send for the job's trigger message: POST <url> on the messaging port, with the
-    // MapJob payload as the JSON body, "{}" without one (the same body the pipeline's CronJob curl publishes).
-    private static DefaultHttpContext NewJobRequest(IServiceProvider services, JobEndpointMetadata metadata, CancellationToken cancellationToken)
+    // The request for the job: POST <url> on the messaging port. MapJob: the request the sidecar would send for the
+    // trigger message, the payload as the JSON body, "{}" without one (the body the pipeline's CronJob curl
+    // publishes). AddJob: no body, so a handler parameter bound from the body fails the run instead of getting an
+    // empty object.
+    private static DefaultHttpContext NewJobRequest(IServiceProvider services, JobEndpointMetadata job, CancellationToken cancellationToken)
     {
-        var body = Encoding.UTF8.GetBytes(metadata.Job.Payload ?? "{}");
         var context = new DefaultHttpContext
         {
             RequestServices = services,
@@ -173,16 +175,21 @@ public static class MessagingJobRunner
         };
 
         // the MapMessaging group answers only on the messaging port
-        context.Connection.LocalPort = metadata.Port;
+        context.Connection.LocalPort = job.Port;
         context.Request.Method = HttpMethods.Post;
-        context.Request.Path = metadata.Url;
-        context.Request.ContentType = "application/json";
-        context.Request.ContentLength = body.Length;
-        context.Request.Body = new MemoryStream(body);
+        context.Request.Path = job.Url;
+        if (job.Body is not null)
+        {
+            var body = Encoding.UTF8.GetBytes(job.Body);
+            context.Request.ContentType = "application/json";
+            context.Request.ContentLength = body.Length;
+            context.Request.Body = new MemoryStream(body);
+            // Minimal API reads a [FromBody] parameter only when the server says the request can have a body
+            context.Features.Set<IHttpRequestBodyDetectionFeature>(new RequestWithBody());
+        }
+
         // kept: on a failure its text (the filter's fault answer) becomes the span's error message
         context.Response.Body = new MemoryStream();
-        // Minimal API reads a [FromBody] parameter only when the server says the request can have a body
-        context.Features.Set<IHttpRequestBodyDetectionFeature>(new RequestWithBody());
         return context;
     }
 

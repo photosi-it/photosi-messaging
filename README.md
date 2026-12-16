@@ -118,8 +118,10 @@ resta invariato.
 I servizi che un handler prende dalla DI si risolvono solo quando arriva il messaggio.
 `MapMessaging` controlla quindi già all'avvio che siano registrati:
 
-- i parametri `[FromServices]` e `[FromKeyedServices]` degli handler di `MapPubSub`, `MapRpc` e
-  `MapJob`, tranne gli opzionali (nullable o con un default: Minimal API passa `null`);
+- i parametri `[FromServices]` e `[FromKeyedServices]` degli handler di `MapPubSub`, `MapRpc`,
+  `MapJob` e `AddJob`, tranne gli opzionali (nullable o con un default: Minimal API passa
+  `null`). Quelli di `AddJob` anche nel servizio, dove il job non ha rotta: il pod del CronJob
+  costruisce lo stesso container;
 - i validator di `AddValidator<T>()`.
 
 Se ne manca qualcuno lancia un'`InvalidOperationException` che li elenca tutti, con rotta e
@@ -154,6 +156,26 @@ builder.Host.UseDefaultServiceProvider(options =>
 - `ValidateScopes` vale anche a runtime: risolvere uno scoped da `app.Services`, fuori da uno
   scope, lancia invece di restituire un'istanza mai rilasciata.
 
+## Job del nuovo flusso (`AddJob`)
+
+```csharp
+messaging.AddJob("cleanup", Cleanup.Handle);   // il nome di jobs.cleanup in deployment.yml
+```
+
+Lo schedule sta in `deployment.yml`, sotto `jobs.<nome>`: ogni schedule diventa un CronJob k8s
+che avvia l'immagine del servizio con `--run-job <nome>` (vedi
+[Da riga di comando](#da-riga-di-comando---run-job)).
+
+- Il nome è quello del file: lettere minuscole, cifre e `-`, prima una lettera.
+- Il servizio non espone il job: nessuna rotta sulla porta di messaggistica, nessuna voce in
+  `/_init`. La rotta `/_job/<nome>` esiste solo nel processo `--run-job`, dove non ascolta
+  nessuno.
+- Lo stesso handler può essere anche un subscriber pub/sub con lo stesso nome, per avviare il
+  job da un messaggio: le rotte sono diverse.
+- Niente payload: il job gira senza body. Un parametro dell'handler letto dal body fa fallire
+  il run (exit code `1`) senza chiamare l'handler.
+- Niente `AddValidator` dopo `AddJob`: non c'è un messaggio da validare.
+
 ## Job schedulati (`MapJob`)
 
 ```csharp
@@ -169,8 +191,8 @@ consegna a **una sola** replica. Il nome del CronJob non può superare i 52 cara
 
 ### Da riga di comando (`--run-job`)
 
-Lo stesso handler gira anche fuori dal broker, per esempio in un Job k8s o da shell. In
-`Program.cs`, al posto di `app.Run()`:
+Un job di `AddJob`, o lo stesso handler di un `MapJob`, gira anche fuori dal broker, per
+esempio in un Job k8s o da shell. In `Program.cs`, al posto di `app.Run()`:
 
 ```csharp
 return await app.RunMessagingAsync();
@@ -180,19 +202,21 @@ Senza argomenti il servizio parte come sempre. Con `--run-job <Nome>` (o `--run-
 esegue quel job nel processo e restituisce l'exit code:
 
 ```
+dotnet CartService.dll --run-job cleanup
 dotnet CartService.dll --run-job RecalculateTotals
 ```
 
-- Chiama lo stesso endpoint che chiamerebbe il sidecar, quindi l'handler ha lo stesso scope DI
-  (DbContext, `IMessagingClient`, ...), lo stesso binding, gli stessi validator e la stessa
-  gestione 550/500. Il body è il `payload` del `MapJob`, `{}` se assente: lo stesso che
-  pubblica il CronJob.
+- `AddJob`: chiama la rotta `/_job/<nome>`, mappata solo in questo processo, senza body.
+- `MapJob`: chiama lo stesso endpoint che chiamerebbe il sidecar. Il body è il `payload` del
+  `MapJob`, `{}` se assente: lo stesso che pubblica il CronJob.
+- In tutti e due i casi l'handler ha lo stesso scope DI (DbContext, `IMessagingClient`, ...), lo
+  stesso binding, gli stessi validator e la stessa gestione 550/500 di un messaggio.
 - Non parte nient'altro: niente Kestrel, niente hosted service, niente `/_init`. Nessuna porta
   aperta, nessun messaggio consumato dalle code.
 - Exit code:
   - `0`: handler completato (2xx);
   - `1`: handler fallito (fault 550, eccezione, run annullato);
-  - `2`: nessun `MapJob` con quel nome.
+  - `2`: nessun job (`AddJob` o `MapJob`) con quel nome.
 
   Un servizio che manca in DI ferma il processo già in `MapMessaging`, prima del job, con
   un'eccezione non gestita (exit code diverso da 0): vedi
@@ -210,7 +234,8 @@ Nel pod di un Job k8s:
   con `restartPolicy: Always`), altrimenti il Job non termina mai;
 - servono gli stessi env del Deployment (connection string, Redis, Sentry, ...);
 - per le tracce Datadog serve anche `DD_TRACE_OTEL_ENABLED=true`. Il run apre uno span radice
-  `messaging.job` (resource `<Directory>/<Nome>`, dall'`ActivitySource` `PhotoSiMessaging`) e
+  `messaging.job` (resource `<nome>` per `AddJob`, `<Directory>/<Nome>` per `MapJob`,
+  dall'`ActivitySource` `PhotoSiMessaging`) e
   query e publish dell'handler ne diventano figli. Un run fallito marca lo span in errore con la
   risposta del filtro (`<Tipo>: <messaggio>` o il fault 550). Senza la variabile manca la radice,
   e ogni query e ogni publish diventa una traccia a sé: qui mancano lo span del sidecar che
@@ -226,8 +251,8 @@ Nel pod di un Job k8s:
   `DD_SERVICE=sidecar:<servizio>`, `DD_ENV`. Senza, il contesto passa comunque e manca solo
   quello span.
 
-La pipeline genera ancora solo CronJob che pubblicano il trigger: `--run-job` serve per i Job
-lanciati a mano o definiti a parte.
+Per i `MapJob` la pipeline di oggi genera ancora CronJob che pubblicano il trigger; i CronJob
+che avviano `--run-job` arrivano con il generatore del nuovo flusso.
 
 ## Deployment
 
