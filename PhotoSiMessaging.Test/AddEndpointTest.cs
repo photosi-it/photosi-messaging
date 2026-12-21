@@ -64,7 +64,6 @@ public class AddEndpointTest
 
     // CONTRACT: the sidecar derives these urls from the names in messaging.yaml (Naming.Route in the generator)
     [DataTestMethod]
-    [DataRow("rpc", "GetTimestamp", "/rpc/gettimestamp")]
     [DataRow("rpc", "get-timestamp", "/rpc/get-timestamp")]
     [DataRow("pubsub", "log-timestamp", "/pubsub/log-timestamp")]
     public void EndpointUrl_IsTheRouteContract(string type, string name, string expected)
@@ -73,13 +72,13 @@ public class AddEndpointTest
     }
 
     [TestMethod]
-    public async Task Endpoints_AnswerOnTheirLowercaseRoute()
+    public async Task Endpoints_AnswerOnTheirRoute()
     {
         await WithApp(m => m
-            .AddRpc("GetOrder", (Order order) => new { order.Value })
+            .AddRpc("get-order", (Order order) => new { order.Value })
             .AddPubSub("order-created", (Order _) => { }), async client =>
         {
-            var reply = await client.PostAsync("/rpc/getorder", Json("""{"value":5}"""));
+            var reply = await client.PostAsync("/rpc/get-order", Json("""{"value":5}"""));
             Assert.AreEqual(HttpStatusCode.OK, reply.StatusCode);
             Assert.AreEqual("""{"value":5}""", await reply.Content.ReadAsStringAsync());
 
@@ -87,13 +86,13 @@ public class AddEndpointTest
         });
     }
 
-    // guards the /_init contract read by sidecarmq: names only, grouped by type, each list sorted ignoring case; an rpc
-    // and a pubSub with the same name are listed once each; jobs are not served, so not listed
+    // guards the /_init contract read by sidecarmq: names only, grouped by type, each list sorted; an rpc and a pubSub
+    // with the same name are listed once each; jobs are not served, so not listed
     [TestMethod]
     public async Task Init_ListsTheNamesByType()
     {
         await WithApp(m => m
-            .AddRpc("GetOrder", () => "ok")
+            .AddRpc("get-order", () => "ok")
             .AddPubSub("order-created", () => { })
             .AddRpc("cancel-order", () => "ok")
             .AddPubSub("cleanup", () => { })
@@ -101,7 +100,7 @@ public class AddEndpointTest
             .AddJob("nightly", () => { }), async client =>
         {
             Assert.AreEqual(
-                """{"rpc":["cancel-order","cleanup","GetOrder"],"pubsub":["cleanup","order-created"]}""",
+                """{"rpc":["cancel-order","cleanup","get-order"],"pubsub":["cleanup","order-created"]}""",
                 await client.GetStringAsync("/_init"));
         });
     }
@@ -111,9 +110,19 @@ public class AddEndpointTest
     public async Task Init_IgnoresTheServiceJsonNamingPolicy()
     {
         await WithApp(
-            m => m.AddRpc("GetOrder", () => "ok"),
-            async client => Assert.AreEqual("""{"rpc":["GetOrder"],"pubsub":[]}""", await client.GetStringAsync("/_init")),
+            m => m.AddRpc("get-order", () => "ok"),
+            async client => Assert.AreEqual("""{"rpc":["get-order"],"pubsub":[]}""", await client.GetStringAsync("/_init")),
             builder => builder.Services.ConfigureHttpJsonOptions(options => options.SerializerOptions.PropertyNamingPolicy = null));
+    }
+
+    // both lists are always there, the empty one too: a pubSub-only service (an rpc-only one in the test above).
+    // Whether the empty list is right is up to messaging.yaml, which the sidecar compares it with
+    [TestMethod]
+    public async Task Init_ListsBothTypesEvenWhenOneIsEmpty()
+    {
+        await WithApp(
+            m => m.AddPubSub("order-created", () => { }),
+            async client => Assert.AreEqual("""{"rpc":[],"pubsub":["order-created"]}""", await client.GetStringAsync("/_init")));
     }
 
     // one queue may carry several topics: the handler tells them apart from the header
@@ -133,16 +142,16 @@ public class AddEndpointTest
 
     // rpc and pubSub alike: malformed body, validator, handler fault
     [DataTestMethod]
-    [DataRow("/rpc/getorder", """{"value":-1}""", "INVALID_MESSAGE")]
+    [DataRow("/rpc/get-order", """{"value":-1}""", "INVALID_MESSAGE")]
     [DataRow("/pubsub/order-created", """{"value":-1}""", "INVALID_MESSAGE")]
-    [DataRow("/rpc/getorder", """{"value":0}""", "INVALID_MESSAGE")]
+    [DataRow("/rpc/get-order", """{"value":0}""", "INVALID_MESSAGE")]
     [DataRow("/pubsub/order-created", """{"value":0}""", "INVALID_MESSAGE")]
-    [DataRow("/rpc/getorder", """{"value":5}""", "OBJECT_NOT_FOUND")]
+    [DataRow("/rpc/get-order", """{"value":5}""", "OBJECT_NOT_FOUND")]
     [DataRow("/pubsub/order-created", """{"value":5}""", "OBJECT_NOT_FOUND")]
     public async Task Faults_Return550WithTheirCode(string url, string body, string code)
     {
         await WithApp(m => m
-            .AddRpc("GetOrder", (Order _) => { throw new ObjectNotFoundException("not found"); }).AddValidator<OrderValidator>()
+            .AddRpc("get-order", (Order _) => { throw new ObjectNotFoundException("not found"); }).AddValidator<OrderValidator>()
             .AddPubSub("order-created", (Order _) => { throw new ObjectNotFoundException("not found"); }).AddValidator<OrderValidator>(), async client =>
         {
             var response = await client.PostAsync(url, Json(body));
@@ -156,16 +165,18 @@ public class AddEndpointTest
     public void UnregisteredService_Throws_NamingTheRoute()
     {
         var error = Assert.ThrowsException<InvalidOperationException>(() => BuildApp().MapMessaging(m => m
-            .AddRpc("GetOrder", ([FromServices] Forgotten _) => "ok")
+            .AddRpc("get-order", ([FromServices] Forgotten _) => "ok")
             .AddPubSub("order-created", ([FromServices] Forgotten _) => { })));
 
-        StringAssert.Contains(error.Message, "/rpc/getorder: parameter _ needs");
+        StringAssert.Contains(error.Message, "/rpc/get-order: parameter _ needs");
         StringAssert.Contains(error.Message, "/pubsub/order-created: parameter _ needs");
     }
 
     [DataTestMethod]
-    [DataRow("1Get")]
-    [DataRow("Get_Order")]
+    [DataRow("GetOrder")]
+    [DataRow("getOrder")]
+    [DataRow("1get")]
+    [DataRow("get_order")]
     [DataRow("GadgetDirectory/Get")]
     [DataRow("Order.Gadget")]
     [DataRow("Get\n")]
@@ -187,11 +198,11 @@ public class AddEndpointTest
         Assert.ThrowsException<ArgumentException>(() => NewBuilder().AddPubSub(name, () => { }));
     }
 
-    // the routes are lowercase: names differing only in case would be the same route
+    // one route per name
     [TestMethod]
-    public void SameNameIgnoringCase_Throws()
+    public void SameName_Throws()
     {
-        Assert.ThrowsException<ArgumentException>(() => NewBuilder().AddRpc("GetOrder", () => "ok").AddRpc("getorder", () => "ok"));
+        Assert.ThrowsException<ArgumentException>(() => NewBuilder().AddRpc("get-order", () => "ok").AddRpc("get-order", () => "ok"));
         Assert.ThrowsException<ArgumentException>(() => NewBuilder().AddPubSub("order", () => { }).AddPubSub("order", () => { }));
     }
 

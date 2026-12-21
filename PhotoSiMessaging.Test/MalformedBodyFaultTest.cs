@@ -35,9 +35,9 @@ public class MalformedBodyFaultTest
         var app = builder.Build();
         app.MapMessaging(m =>
         {
-            m.AddRpc("Echo", (EchoRequest r) => new { r.Value });
+            m.AddRpc("echo", (EchoRequest r) => new { r.Value });
             m.AddPubSub("notify", (EchoRequest _) => { });
-            m.AddRpc("EchoBoom", (EchoRequest _) => { throw new ObjectNotFoundException("echo 42 not found"); });
+            m.AddRpc("echo-boom", (EchoRequest _) => { throw new ObjectNotFoundException("echo 42 not found"); });
             m.AddPubSub("notify-boom", (EchoRequest _) => { throw new ObjectNotFoundException("notify 42 not found"); });
             m.AddPubSub("notify-crash", (EchoRequest _) => { throw new InvalidOperationException("Sequence contains more than one element"); });
             m.AddPubSub("notify-timeout", (EchoRequest _) => { throw new TaskCanceledException("The request was canceled due to the configured HttpClient.Timeout of 100 seconds elapsing."); });
@@ -101,7 +101,7 @@ public class MalformedBodyFaultTest
         try
         {
             using var client = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{port}") };
-            var resp = await client.PostAsync("/rpc/echoboom", Json("""{"value":5}"""));
+            var resp = await client.PostAsync("/rpc/echo-boom", Json("""{"value":5}"""));
 
             Assert.AreEqual(550, (int)resp.StatusCode);
             StringAssert.Contains(await resp.Content.ReadAsStringAsync(), "\"ExceptionCode\":\"OBJECT_NOT_FOUND\"");

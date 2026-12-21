@@ -86,7 +86,7 @@ ritentato (ritentare = rischiare un duplicato).
 ```csharp
 app.MapMessaging(messaging =>
 {
-    messaging.AddRpc("GetTimestamp", GetTimestamp.Handle);      // rpc.endpoints in deployment.yml
+    messaging.AddRpc("get-timestamp", GetTimestamp.Handle);     // rpc.endpoints in deployment.yml
     messaging.AddPubSub("log-timestamp", LogTimestamp.Handle);  // pubsub.endpoints in deployment.yml
     messaging.AddJob("cleanup", Cleanup.Handle);                // jobs in deployment.yml
 });
@@ -95,26 +95,29 @@ app.MapMessaging(messaging =>
 Il codice dichiara solo il nome. Topic, code, prefetch, DMQ e schedule stanno in `deployment.yml`,
 alla radice del repository.
 
-- Nomi, gli stessi del file:
-  - RPC: lettere, cifre e `-`, prima una lettera;
-  - PubSub e job: come gli RPC, ma solo minuscole;
-  - univoci per tipo, senza distinguere maiuscole e minuscole. Un RPC, un PubSub e un job possono
-    avere lo stesso nome.
-- Rotte: `POST /rpc/<nome>` e `POST /pubsub/<nome>`, tutto minuscolo. **È un contratto**: il sidecar
-  le ricava dal nome in `messaging.yaml`.
+- Nomi, gli stessi del file, in kebab-case come nella RFC (RPC, PubSub e job):
+  - lettere minuscole, cifre e `-`, prima una lettera;
+  - univoci per tipo. Un RPC, un PubSub e un job possono avere lo stesso nome.
+- Rotte: `POST /rpc/<nome>` e `POST /pubsub/<nome>`. **È un contratto**: il sidecar le ricava dal
+  nome in `messaging.yaml`.
 - Un PubSub può avere più topic sulla stessa coda. L'handler legge quello di provenienza da
   `[FromHeader(Name = "X-Photosi-Topic")]`.
 - `GET /_init` elenca i nomi degli endpoint, divisi per tipo, ognuno dei due elenchi in ordine
-  alfabetico senza distinguere maiuscole e minuscole:
+  alfabetico:
 
   ```json
-  { "rpc": ["GetTimestamp"], "pubsub": ["cleanup", "log-timestamp"] }
+  { "rpc": ["get-timestamp"], "pubsub": ["cleanup", "log-timestamp"] }
   ```
 
-  Il sidecar lo legge una volta all'avvio, per controllare che il servizio esponga gli endpoint di
-  `messaging.yaml`. Solo i nomi: la rotta la ricava dal nome, topic e code stanno nel file. I job
-  non ci sono, perché il servizio non li espone. I nomi `rpc` e `pubsub` non dipendono dalle opzioni
-  JSON del servizio.
+  Il sidecar lo legge una volta all'avvio, per controllare che il servizio esponga gli endpoint del
+  suo gruppo in `messaging.yaml`, ognuno nell'elenco del suo tipo. Solo i nomi: la rotta la ricava
+  dal nome, topic e code stanno nel file. I job non ci sono, perché il servizio non li espone; i
+  gruppi neanche, perché il servizio non li conosce.
+  - `rpc` e `pubsub` ci sono sempre, vuoti se il servizio non ha endpoint di quel tipo (solo RPC o
+    solo PubSub). Se l'elenco vuoto è giusto lo dice `messaging.yaml`.
+  - I nomi `rpc` e `pubsub` non dipendono dalle opzioni JSON del servizio.
+  - Il sidecar ignora le chiavi che non conosce: una chiave aggiunta in futuro non rompe i sidecar
+    già in esercizio.
 
 > **Serve un sidecar che legge `messaging.yaml`.** Quelli fino alla 1.0.1 ricavano topic e code da
 > `/_init`, che non li contiene più: il servizio diventerebbe ready senza ricevere i suoi messaggi.

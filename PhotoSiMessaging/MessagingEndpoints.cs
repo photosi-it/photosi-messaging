@@ -18,15 +18,19 @@ namespace PhotoSiMessaging;
 
 // Broker surface consumed by sidecarmq (photosi-it/sidecarmq). What to consume is in deployment.yml (topics, queues,
 // prefetch, DMQ), which the sidecar reads as messaging.yaml: it delivers each message by POSTing to the endpoint's url,
-// derived from the name, and reads GET /_init once at startup, to check that the app exposes the endpoints of the file.
+// derived from the name, and reads GET /_init once at startup, to check that the app exposes the endpoints of its group.
 
 // An AddRpc/AddPubSub declaration. Type: "rpc" / "pubsub", as in deployment.yml.
 internal sealed record EndpointRegistration(string Name, string Type, string Url);
 
-// CONTRACT with sidecarmq, GET /_init: the names of the endpoints the app serves, grouped by type, each list sorted
-// ignoring case. The shape of codeEndpoints in messaging.yaml, so the sidecar compares like with like. Names only:
-// the sidecar derives the url from the name, topics and queues are in messaging.yaml. No jobs: the app does not serve
-// them. The JSON names are fixed here, whatever JSON options the service sets.
+// CONTRACT with sidecarmq, GET /_init: the names of the endpoints the app serves, grouped by type, each list sorted.
+// The shape of codeEndpoints in messaging.yaml, so the sidecar compares like with like. Names only: the sidecar derives
+// the url from the name, topics and queues are in messaging.yaml. No jobs: the app does not serve them. No groups
+// either: the app does not know them, so the sidecar picks from messaging.yaml the endpoints of its group and checks
+// that each one is in the list of its type. Both lists are always there, empty when the service has no endpoint of
+// that type (an rpc-only or a pubSub-only service); whether that is right is up to messaging.yaml. The JSON names are
+// fixed here, whatever JSON options the service sets. The sidecar ignores the keys it does not know: a key added later
+// does not break the sidecars already running.
 internal sealed record InitResponse(
     [property: JsonPropertyName("rpc")] IReadOnlyList<string> Rpc,
     [property: JsonPropertyName("pubsub")] IReadOnlyList<string> PubSub)
@@ -37,7 +41,7 @@ internal sealed record InitResponse(
     private static List<string> Names(IEnumerable<EndpointRegistration> endpoints, string type) =>
         endpoints.Where(endpoint => endpoint.Type == type)
             .Select(endpoint => endpoint.Name)
-            .Order(StringComparer.OrdinalIgnoreCase)
+            .Order(StringComparer.Ordinal)
             .ToList();
 }
 
@@ -61,12 +65,10 @@ public class MessagingRouteBuilder
     private readonly List<JobRegistration> _jobRegistrations = [];
     private RouteHandlerBuilder? _lastRoute;
 
-    // the job names of deployment.yml (`jobs.<name>`), and so of `--run-job <name>` and of the CronJobs
-    private static readonly Regex JobName = new(@"^[a-z][a-z0-9-]*\z", RegexOptions.CultureInvariant);
-
-    // the endpoint names of deployment.yml: an rpc name is free, a pubSub one ends up in the queue name
-    private static readonly Regex RpcName = new(@"^[A-Za-z][A-Za-z0-9-]*\z", RegexOptions.CultureInvariant);
-    private static readonly Regex PubSubName = new(@"^[a-z][a-z0-9-]*\z", RegexOptions.CultureInvariant);
+    // the names of deployment.yml, kebab-case as the RFC wants them (lowercase letters, digits and '-', starting with
+    // a letter): rpc and pubSub endpoints (`rpc.endpoints`, `pubsub.endpoints`, the route's last segment) and jobs
+    // (`jobs.<name>`, so `--run-job <name>` and the CronJobs)
+    private static readonly Regex Name = new(@"^[a-z][a-z0-9-]*\z", RegexOptions.CultureInvariant);
 
     internal MessagingRouteBuilder(RouteGroupBuilder group, int port = MessagingEndpoints.DefaultPort)
     {
@@ -83,9 +85,9 @@ public class MessagingRouteBuilder
     public MessagingRouteBuilder AddRpc(string name, Delegate handler)
     {
         ArgumentNullException.ThrowIfNull(name);
-        if (!RpcName.IsMatch(name))
+        if (!Name.IsMatch(name))
         {
-            throw new ArgumentException($"AddRpc \"{name}\": an rpc name is letters, digits and '-', starting with a letter, as under `rpc.endpoints` in deployment.yml.", nameof(name));
+            throw new ArgumentException($"AddRpc \"{name}\": an rpc name is lowercase letters, digits and '-', starting with a letter, as under `rpc.endpoints` in deployment.yml.", nameof(name));
         }
 
         return Add(nameof(AddRpc), "rpc", name, handler);
@@ -97,7 +99,7 @@ public class MessagingRouteBuilder
     public MessagingRouteBuilder AddPubSub(string name, Delegate handler)
     {
         ArgumentNullException.ThrowIfNull(name);
-        if (!PubSubName.IsMatch(name))
+        if (!Name.IsMatch(name))
         {
             throw new ArgumentException($"AddPubSub \"{name}\": a pubSub name is lowercase letters, digits and '-', starting with a letter, as under `pubsub.endpoints` in deployment.yml.", nameof(name));
         }
@@ -115,7 +117,7 @@ public class MessagingRouteBuilder
     {
         ArgumentNullException.ThrowIfNull(name);
         ArgumentNullException.ThrowIfNull(handler);
-        if (!JobName.IsMatch(name))
+        if (!Name.IsMatch(name))
         {
             throw new ArgumentException($"AddJob \"{name}\": a job name is lowercase letters, digits and '-', starting with a letter, as under `jobs` in deployment.yml.", nameof(name));
         }
@@ -181,7 +183,7 @@ public class MessagingRouteBuilder
         ArgumentNullException.ThrowIfNull(handler);
         // route and /_init entry come from the same call: they cannot diverge
         var endpoint = new EndpointRegistration(name, type, MessagingEndpoints.EndpointUrl(type, name));
-        // same url = same name ignoring case; an rpc and a pubSub may share a name
+        // same url = same name; an rpc and a pubSub may share a name
         if (_endpoints.Find(other => other.Url == endpoint.Url) is { } existing)
         {
             throw new ArgumentException($"{method} \"{name}\": \"{existing.Name}\" is already registered on {existing.Url}.", nameof(name));
@@ -263,14 +265,14 @@ public static class MessagingEndpoints
     internal const int DefaultPort = 8081;
 
     // CONTRACT with sidecarmq and the deployment generator: an endpoint of deployment.yml is served on
-    // POST /<rpc|pubsub>/<name>, all lowercase. The sidecar derives the url from the name in messaging.yaml, it doesn't
-    // read it from here: changing the rule breaks every service.
+    // POST /<rpc|pubsub>/<name>, the name as it is (lowercase, by the naming rule). The sidecar derives the url from the
+    // name in messaging.yaml, it doesn't read it from here: changing the rule breaks every service.
     internal const string RpcRoute = "/rpc";
     internal const string PubSubRoute = "/pubsub";
 
     // type: "rpc" / "pubsub", as in deployment.yml
     internal static string EndpointUrl(string type, string name) =>
-        $"{(type == "rpc" ? RpcRoute : PubSubRoute)}/{name.ToLowerInvariant()}";
+        $"{(type == "rpc" ? RpcRoute : PubSubRoute)}/{name}";
 
     // Maps the subscribers + GET /_init and registers the dedicated listener.
     // Everything is excluded from OpenAPI and answers only on the messaging port: expose only

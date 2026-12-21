@@ -55,7 +55,7 @@ public class ServiceRegistrationTest
         var app = BuildApp();
 
         app.MapMessaging(m => m
-            .AddRpc("Get", ([FromServices] Registered _, [FromServices] IMessagingClient __) => "ok")
+            .AddRpc("get", ([FromServices] Registered _, [FromServices] IMessagingClient __) => "ok")
             .AddValidator<OrderValidator>()
             .AddJob("cleanup", ([FromServices] Registered _) => { }));
     }
@@ -83,7 +83,7 @@ public class ServiceRegistrationTest
     [TestMethod]
     public void ValidatorNotRegistered_Throws()
     {
-        var error = MapExpectingFailure(m => m.AddRpc("Get", (Order o) => "ok").AddValidator<ForgottenValidator>());
+        var error = MapExpectingFailure(m => m.AddRpc("get", (Order o) => "ok").AddValidator<ForgottenValidator>());
 
         StringAssert.Contains(error.Message, "/rpc/get: AddValidator needs PhotoSiMessaging.Test.ServiceRegistrationTest.ForgottenValidator");
     }
@@ -93,7 +93,7 @@ public class ServiceRegistrationTest
     public void SeveralMissing_ListedTogether()
     {
         var error = MapExpectingFailure(m => m
-            .AddRpc("Get", ([FromServices] Forgotten _) => "ok").AddValidator<ForgottenValidator>()
+            .AddRpc("get", ([FromServices] Forgotten _) => "ok").AddValidator<ForgottenValidator>()
             .AddPubSub("order-created", Handlers.Handle));
 
         StringAssert.Contains(error.Message, "3 service(s)");
@@ -109,18 +109,18 @@ public class ServiceRegistrationTest
         var app = BuildApp();
 
         app.MapMessaging(m => m
-            .AddRpc("Nullable", ([FromServices] Forgotten? _) => "ok")
-            .AddRpc("Default", ([FromServices] Forgotten _ = null!) => "ok"));
+            .AddRpc("nullable", ([FromServices] Forgotten? _) => "ok")
+            .AddRpc("default", ([FromServices] Forgotten _ = null!) => "ok"));
     }
 
     [TestMethod]
     public void KeyedServices_CheckedWithTheirKey()
     {
         var app = BuildApp(services => services.AddKeyedScoped<Registered>("live"));
-        app.MapMessaging(m => m.AddRpc("Live", ([FromKeyedServices("live")] Registered _) => "ok"));
+        app.MapMessaging(m => m.AddRpc("live", ([FromKeyedServices("live")] Registered _) => "ok"));
 
         var error = MapExpectingFailure(
-            m => m.AddRpc("Develop", ([FromKeyedServices("develop")] Registered _) => "ok"),
+            m => m.AddRpc("develop", ([FromKeyedServices("develop")] Registered _) => "ok"),
             services => services.AddKeyedScoped<Registered>("live"));
         StringAssert.Contains(error.Message, "parameter _ needs PhotoSiMessaging.Test.ServiceRegistrationTest.Registered with key \"develop\"");
     }
@@ -130,9 +130,9 @@ public class ServiceRegistrationTest
     public void GenericServices_ResolvedThroughOpenGenericsAndNamedAsInCSharp()
     {
         var app = BuildApp();
-        app.MapMessaging(m => m.AddRpc("Logged", ([FromServices] ILogger<Order> _) => "ok"));
+        app.MapMessaging(m => m.AddRpc("logged", ([FromServices] ILogger<Order> _) => "ok"));
 
-        var error = MapExpectingFailure(m => m.AddRpc("Get", ([FromServices] IRepository<Order> _) => "ok"));
+        var error = MapExpectingFailure(m => m.AddRpc("get", ([FromServices] IRepository<Order> _) => "ok"));
         StringAssert.Contains(error.Message, "needs PhotoSiMessaging.Test.ServiceRegistrationTest.IRepository<PhotoSiMessaging.Test.ServiceRegistrationTest.Order>");
     }
 }
