@@ -36,19 +36,20 @@ public class AddEndpointTest
         return port;
     }
 
-    private static WebApplication BuildApp()
+    private static WebApplication BuildApp(Action<WebApplicationBuilder>? configure = null)
     {
         var builder = WebApplication.CreateBuilder();
         builder.Logging.ClearProviders();
         builder.Services.AddMessagingClient();
         builder.Services.AddSingleton<OrderValidator>();
+        configure?.Invoke(builder);
         return builder.Build();
     }
 
-    private static async Task WithApp(Action<MessagingRouteBuilder> map, Func<HttpClient, Task> test)
+    private static async Task WithApp(Action<MessagingRouteBuilder> map, Func<HttpClient, Task> test, Action<WebApplicationBuilder>? configure = null)
     {
         var port = FreePort();
-        await using var app = BuildApp();
+        await using var app = BuildApp(configure);
         app.MapMessaging(map, port: port);
         await app.StartAsync();
         using var client = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{port}") };
@@ -65,7 +66,7 @@ public class AddEndpointTest
     [DataTestMethod]
     [DataRow("rpc", "GetTimestamp", "/rpc/gettimestamp")]
     [DataRow("rpc", "get-timestamp", "/rpc/get-timestamp")]
-    [DataRow("pubSub", "log-timestamp", "/pubsub/log-timestamp")]
+    [DataRow("pubsub", "log-timestamp", "/pubsub/log-timestamp")]
     public void EndpointUrl_IsTheRouteContract(string type, string name, string expected)
     {
         Assert.AreEqual(expected, MessagingEndpoints.EndpointUrl(type, name));
@@ -86,18 +87,33 @@ public class AddEndpointTest
         });
     }
 
-    // guards the /_init contract read by sidecarmq, "rpc"/"pubSub" type strings included
+    // guards the /_init contract read by sidecarmq: names only, grouped by type, each list sorted ignoring case; an rpc
+    // and a pubSub with the same name are listed once each; jobs are not served, so not listed
     [TestMethod]
-    public async Task Init_ListsTheEndpoints()
+    public async Task Init_ListsTheNamesByType()
     {
         await WithApp(m => m
             .AddRpc("GetOrder", () => "ok")
-            .AddPubSub("order-created", () => { }), async client =>
+            .AddPubSub("order-created", () => { })
+            .AddRpc("cancel-order", () => "ok")
+            .AddPubSub("cleanup", () => { })
+            .AddRpc("cleanup", () => "ok")
+            .AddJob("nightly", () => { }), async client =>
         {
             Assert.AreEqual(
-                """{"messages":[{"name":"GetOrder","type":"rpc","url":"/rpc/getorder"},{"name":"order-created","type":"pubSub","url":"/pubsub/order-created"}]}""",
+                """{"rpc":["cancel-order","cleanup","GetOrder"],"pubsub":["cleanup","order-created"]}""",
                 await client.GetStringAsync("/_init"));
         });
+    }
+
+    // the JSON names are the contract: a service that changes its JSON options does not change them
+    [TestMethod]
+    public async Task Init_IgnoresTheServiceJsonNamingPolicy()
+    {
+        await WithApp(
+            m => m.AddRpc("GetOrder", () => "ok"),
+            async client => Assert.AreEqual("""{"rpc":["GetOrder"],"pubsub":[]}""", await client.GetStringAsync("/_init")),
+            builder => builder.Services.ConfigureHttpJsonOptions(options => options.SerializerOptions.PropertyNamingPolicy = null));
     }
 
     // one queue may carry several topics: the handler tells them apart from the header
@@ -185,6 +201,6 @@ public class AddEndpointTest
     {
         var builder = NewBuilder().AddRpc("cleanup", () => "ok").AddPubSub("cleanup", () => { }).AddJob("cleanup", () => { });
 
-        CollectionAssert.AreEqual(new[] { "/rpc/cleanup", "/pubsub/cleanup" }, builder.Messages.Select(message => message.Url).ToList());
+        CollectionAssert.AreEqual(new[] { "/rpc/cleanup", "/pubsub/cleanup" }, builder.Endpoints.Select(endpoint => endpoint.Url).ToList());
     }
 }

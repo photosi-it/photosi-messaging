@@ -104,7 +104,17 @@ alla radice del repository.
   le ricava dal nome in `messaging.yaml`.
 - Un PubSub può avere più topic sulla stessa coda. L'handler legge quello di provenienza da
   `[FromHeader(Name = "X-Photosi-Topic")]`.
-- `GET /_init` elenca gli endpoint in `messages` (`name`, `type` `rpc` o `pubSub`, `url`).
+- `GET /_init` elenca i nomi degli endpoint, divisi per tipo, ognuno dei due elenchi in ordine
+  alfabetico senza distinguere maiuscole e minuscole:
+
+  ```json
+  { "rpc": ["GetTimestamp"], "pubsub": ["cleanup", "log-timestamp"] }
+  ```
+
+  Il sidecar lo legge una volta all'avvio, per controllare che il servizio esponga gli endpoint di
+  `messaging.yaml`. Solo i nomi: la rotta la ricava dal nome, topic e code stanno nel file. I job
+  non ci sono, perché il servizio non li espone. I nomi `rpc` e `pubsub` non dipendono dalle opzioni
+  JSON del servizio.
 
 > **Serve un sidecar che legge `messaging.yaml`.** Quelli fino alla 1.0.1 ricavano topic e code da
 > `/_init`, che non li contiene più: il servizio diventerebbe ready senza ricevere i suoi messaggi.

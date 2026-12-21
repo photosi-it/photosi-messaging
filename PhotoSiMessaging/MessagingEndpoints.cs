@@ -3,6 +3,7 @@ using Microsoft.AspNetCore.Hosting.Server;
 using System.Reflection;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
 using FluentValidation;
 using Microsoft.AspNetCore.Builder;
@@ -17,12 +18,28 @@ namespace PhotoSiMessaging;
 
 // Broker surface consumed by sidecarmq (photosi-it/sidecarmq). What to consume is in deployment.yml (topics, queues,
 // prefetch, DMQ), which the sidecar reads as messaging.yaml: it delivers each message by POSTing to the endpoint's url,
-// and reads GET /_init once at startup, to check that the app exposes the endpoints of the file.
+// derived from the name, and reads GET /_init once at startup, to check that the app exposes the endpoints of the file.
 
-// Type: "rpc" / "pubSub", the strings the sidecar switches on.
-internal record InitMessage(string Name, string Type, string Url);
+// An AddRpc/AddPubSub declaration. Type: "rpc" / "pubsub", as in deployment.yml.
+internal sealed record EndpointRegistration(string Name, string Type, string Url);
 
-internal record InitResponse(List<InitMessage> Messages);
+// CONTRACT with sidecarmq, GET /_init: the names of the endpoints the app serves, grouped by type, each list sorted
+// ignoring case. The shape of codeEndpoints in messaging.yaml, so the sidecar compares like with like. Names only:
+// the sidecar derives the url from the name, topics and queues are in messaging.yaml. No jobs: the app does not serve
+// them. The JSON names are fixed here, whatever JSON options the service sets.
+internal sealed record InitResponse(
+    [property: JsonPropertyName("rpc")] IReadOnlyList<string> Rpc,
+    [property: JsonPropertyName("pubsub")] IReadOnlyList<string> PubSub)
+{
+    internal static InitResponse From(IReadOnlyList<EndpointRegistration> endpoints) =>
+        new(Names(endpoints, "rpc"), Names(endpoints, "pubsub"));
+
+    private static List<string> Names(IEnumerable<EndpointRegistration> endpoints, string type) =>
+        endpoints.Where(endpoint => endpoint.Type == type)
+            .Select(endpoint => endpoint.Name)
+            .Order(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+}
 
 // Endpoint metadata of a job's route: how `--run-job` (MessagingJobRunner) finds the job's endpoint and builds its
 // in-memory request (url, messaging port).
@@ -39,7 +56,7 @@ public class MessagingRouteBuilder
 {
     private readonly RouteGroupBuilder _group;
     private readonly int _port;
-    private readonly List<InitMessage> _messages = [];
+    private readonly List<EndpointRegistration> _endpoints = [];
     private readonly List<RouteServices> _routes = [];
     private readonly List<JobRegistration> _jobRegistrations = [];
     private RouteHandlerBuilder? _lastRoute;
@@ -57,7 +74,7 @@ public class MessagingRouteBuilder
         _port = port;
     }
 
-    internal IReadOnlyList<InitMessage> Messages => _messages;
+    internal IReadOnlyList<EndpointRegistration> Endpoints => _endpoints;
 
     internal IReadOnlyList<JobRegistration> JobRegistrations => _jobRegistrations;
 
@@ -85,7 +102,7 @@ public class MessagingRouteBuilder
             throw new ArgumentException($"AddPubSub \"{name}\": a pubSub name is lowercase letters, digits and '-', starting with a letter, as under `pubsub.endpoints` in deployment.yml.", nameof(name));
         }
 
-        return Add(nameof(AddPubSub), "pubSub", name, handler);
+        return Add(nameof(AddPubSub), "pubsub", name, handler);
     }
 
     // Scheduled job: the schedule lives in deployment.yml under `jobs.<name>`, one k8s CronJob per
@@ -163,16 +180,16 @@ public class MessagingRouteBuilder
     {
         ArgumentNullException.ThrowIfNull(handler);
         // route and /_init entry come from the same call: they cannot diverge
-        var message = new InitMessage(name, type, MessagingEndpoints.EndpointUrl(type, name));
+        var endpoint = new EndpointRegistration(name, type, MessagingEndpoints.EndpointUrl(type, name));
         // same url = same name ignoring case; an rpc and a pubSub may share a name
-        if (_messages.Find(other => other.Url == message.Url) is { } existing)
+        if (_endpoints.Find(other => other.Url == endpoint.Url) is { } existing)
         {
             throw new ArgumentException($"{method} \"{name}\": \"{existing.Name}\" is already registered on {existing.Url}.", nameof(name));
         }
 
-        _lastRoute = _group.MapPost(message.Url, handler);
-        _messages.Add(message);
-        _routes.Add(new RouteServices(message.Url, handler.Method, []));
+        _lastRoute = _group.MapPost(endpoint.Url, handler);
+        _endpoints.Add(endpoint);
+        _routes.Add(new RouteServices(endpoint.Url, handler.Method, []));
         return this;
     }
 
@@ -251,7 +268,7 @@ public static class MessagingEndpoints
     internal const string RpcRoute = "/rpc";
     internal const string PubSubRoute = "/pubsub";
 
-    // type: "rpc" / "pubSub", as in /_init
+    // type: "rpc" / "pubsub", as in deployment.yml
     internal static string EndpointUrl(string type, string name) =>
         $"{(type == "rpc" ? RpcRoute : PubSubRoute)}/{name.ToLowerInvariant()}";
 
@@ -385,7 +402,7 @@ public static class MessagingEndpoints
             MessagingJobRunner.StopOnStartup(app);
         }
 
-        var init = new InitResponse(builder.Messages.ToList());
+        var init = InitResponse.From(builder.Endpoints);
         group.MapGet("/_init", () => Results.Ok(init));
     }
 
