@@ -218,7 +218,7 @@ public class MessagingRouteBuilder
     }
 
     // "System.Collections.Generic.IEnumerable<Foo.Bar>", not the reflection "IEnumerable`1[[...]]"
-    private static string TypeName(Type type)
+    internal static string TypeName(Type type)
     {
         if (!type.IsGenericType)
         {

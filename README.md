@@ -104,6 +104,8 @@ messaging.AddRpc("get-order", GetOrder.Handle).AddValidator<OrderValidator>();
 
 - `AddValidator<T>()` valida il messaggio con FluentValidation prima dell'handler. Se non è valido
   risponde `550 INVALID_MESSAGE`. Il validator va registrato in DI.
+  - Se l'handler non ha un parametro del tipo validato il servizio non parte: il validator non
+    girerebbe mai e i messaggi passerebbero senza controllo.
 - `AddEndpointFilter` e le altre estensioni ASP.NET su `IEndpointConventionBuilder` valgono solo per
   quell'endpoint. Un'eccezione lanciata da un filtro è gestita come quelle dell'handler (550/500).
 - `AddJob` non restituisce nulla.

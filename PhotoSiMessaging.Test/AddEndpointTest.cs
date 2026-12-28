@@ -18,6 +18,12 @@ public class AddEndpointTest
 {
     public record Order(ushort Value);
 
+    public record GiftOrder(ushort Value, string Note) : Order(Value);
+
+    public record Customer(string Name);
+
+    public record struct Point(int X);
+
     private sealed class Forgotten;
 
     private sealed class OrderValidator : AbstractValidator<Order>
@@ -27,6 +33,10 @@ public class AddEndpointTest
             RuleFor(order => order.Value).GreaterThan((ushort)0);
         }
     }
+
+    private sealed class GiftOrderValidator : AbstractValidator<GiftOrder>;
+
+    private sealed class PointValidator : AbstractValidator<Point>;
 
     private static int FreePort()
     {
@@ -182,6 +192,28 @@ public class AddEndpointTest
             Assert.AreEqual(550, (int)(await client.PostAsync("/rpc/get-order", Json("""{"value":0}"""))).StatusCode);
             Assert.AreEqual(HttpStatusCode.OK, (await client.PostAsync("/pubsub/order-created", Json("""{"value":0}"""))).StatusCode);
         });
+    }
+
+    // it would never run: the filter finds no argument to validate and lets every message through
+    [TestMethod]
+    public void AddValidator_OfAMessageTheHandlerDoesNotTake_Throws()
+    {
+        var error = Assert.ThrowsException<InvalidOperationException>(() =>
+            NewBuilder().AddRpc("get-customer", (Customer _) => "ok").AddValidator<OrderValidator>());
+
+        StringAssert.Contains(error.Message, "/rpc/get-customer: AddValidator<PhotoSiMessaging.Test.AddEndpointTest.OrderValidator> validates PhotoSiMessaging.Test.AddEndpointTest.Order,");
+        Assert.ThrowsException<InvalidOperationException>(() => NewBuilder().AddPubSub("order-created", () => { }).AddValidator<OrderValidator>());
+    }
+
+    // whatever may match when a message arrives is accepted
+    [TestMethod]
+    public void AddValidator_OfARelatedType_IsAccepted()
+    {
+        NewBuilder().AddRpc("same", (Order _) => "ok").AddValidator<IValidator<Order>>();
+        NewBuilder().AddRpc("validator-of-the-base", (GiftOrder _) => "ok").AddValidator<OrderValidator>();
+        NewBuilder().AddRpc("handler-of-the-base", (Order _) => "ok").AddValidator<GiftOrderValidator>();
+        NewBuilder().AddRpc("nullable-struct", (Point? _) => "ok").AddValidator<PointValidator>();
+        NewBuilder().AddRpc("untyped", () => "ok").AddValidator<IValidator>();
     }
 
     // ASP.NET's own extensions work on one endpoint, and what a filter throws gets the group's fault mapping
