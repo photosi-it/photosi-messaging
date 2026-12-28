@@ -1,4 +1,3 @@
-using FluentValidation;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Routing;
@@ -24,8 +23,6 @@ public class AddJobTest
     }
 
     private sealed class Forgotten;
-
-    private sealed class OrderValidator : AbstractValidator<Order>;
 
     private static string[] RunJobArgs(string name) => ["app.dll", "--run-job", name];
 
@@ -62,9 +59,11 @@ public class AddJobTest
     [TestMethod]
     public void ServerProcess_MapsNoJobRoute()
     {
-        var (app, _) = Map(m => m
-            .AddPubSub("notify", () => { })
-            .AddJob("cleanup", (Calls c) => c.Items.Add("job")), ServerArgs);
+        var (app, _) = Map(m =>
+        {
+            m.AddPubSub("notify", () => { });
+            m.AddJob("cleanup", (Calls c) => c.Items.Add("job"));
+        }, ServerArgs);
 
         var routes = Routes(app);
 
@@ -87,9 +86,11 @@ public class AddJobTest
     [TestMethod]
     public async Task RunJob_SubscriberWithTheSameName_RunsTheJob()
     {
-        var (app, calls) = Map(m => m
-            .AddPubSub("cleanup", (Calls c) => c.Items.Add("subscriber"))
-            .AddJob("cleanup", (Calls c) => c.Items.Add("job")), RunJobArgs("cleanup"));
+        var (app, calls) = Map(m =>
+        {
+            m.AddPubSub("cleanup", (Calls c) => c.Items.Add("subscriber"));
+            m.AddJob("cleanup", (Calls c) => c.Items.Add("job"));
+        }, RunJobArgs("cleanup"));
 
         Assert.AreEqual(MessagingJobRunner.ExitOk, await Run(app, "cleanup"));
         CollectionAssert.AreEqual(new[] { "job" }, calls.Items);
@@ -118,9 +119,11 @@ public class AddJobTest
     [TestMethod]
     public async Task RunJob_SeveralJobs_RunsTheOneNamed()
     {
-        var (app, calls) = Map(m => m
-            .AddJob("recalculate", (Calls c) => c.Items.Add("recalculate"))
-            .AddJob("cleanup", (Calls c) => c.Items.Add("cleanup")), RunJobArgs("cleanup"));
+        var (app, calls) = Map(m =>
+        {
+            m.AddJob("recalculate", (Calls c) => c.Items.Add("recalculate"));
+            m.AddJob("cleanup", (Calls c) => c.Items.Add("cleanup"));
+        }, RunJobArgs("cleanup"));
 
         Assert.AreEqual(MessagingJobRunner.ExitOk, await Run(app, "cleanup"));
         CollectionAssert.AreEqual(new[] { "cleanup" }, calls.Items);
@@ -162,17 +165,9 @@ public class AddJobTest
     [TestMethod]
     public void AddJob_Twice_Throws()
     {
-        var builder = NewBuilder().AddJob("cleanup", () => { });
+        var builder = NewBuilder();
+        builder.AddJob("cleanup", () => { });
 
         Assert.ThrowsException<ArgumentException>(() => builder.AddJob("cleanup", () => { }));
-    }
-
-    // a job has no message to validate
-    [TestMethod]
-    public void AddValidator_AfterAddJob_Throws()
-    {
-        var builder = NewBuilder().AddJob("cleanup", () => { });
-
-        Assert.ThrowsException<InvalidOperationException>(() => builder.AddValidator<OrderValidator>());
     }
 }

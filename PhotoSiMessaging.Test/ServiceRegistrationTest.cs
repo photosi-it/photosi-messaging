@@ -54,10 +54,11 @@ public class ServiceRegistrationTest
     {
         var app = BuildApp();
 
-        app.MapMessaging(m => m
-            .AddRpc("get", ([FromServices] Registered _, [FromServices] IMessagingClient __) => "ok")
-            .AddValidator<OrderValidator>()
-            .AddJob("cleanup", ([FromServices] Registered _) => { }));
+        app.MapMessaging(m =>
+        {
+            m.AddRpc("get", (Order _, [FromServices] Registered _, [FromServices] IMessagingClient _) => "ok").AddValidator<OrderValidator>();
+            m.AddJob("cleanup", ([FromServices] Registered _) => { });
+        });
     }
 
     [TestMethod]
@@ -92,9 +93,11 @@ public class ServiceRegistrationTest
     [TestMethod]
     public void SeveralMissing_ListedTogether()
     {
-        var error = MapExpectingFailure(m => m
-            .AddRpc("get", ([FromServices] Forgotten _) => "ok").AddValidator<ForgottenValidator>()
-            .AddPubSub("order-created", Handlers.Handle));
+        var error = MapExpectingFailure(m =>
+        {
+            m.AddRpc("get", (Order _, [FromServices] Forgotten _) => "ok").AddValidator<ForgottenValidator>();
+            m.AddPubSub("order-created", Handlers.Handle);
+        });
 
         StringAssert.Contains(error.Message, "3 service(s)");
         StringAssert.Contains(error.Message, "/rpc/get: parameter _");
@@ -108,9 +111,11 @@ public class ServiceRegistrationTest
     {
         var app = BuildApp();
 
-        app.MapMessaging(m => m
-            .AddRpc("nullable", ([FromServices] Forgotten? _) => "ok")
-            .AddRpc("default", ([FromServices] Forgotten _ = null!) => "ok"));
+        app.MapMessaging(m =>
+        {
+            m.AddRpc("nullable", ([FromServices] Forgotten? _) => "ok");
+            m.AddRpc("default", ([FromServices] Forgotten _ = null!) => "ok");
+        });
     }
 
     [TestMethod]

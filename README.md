@@ -95,6 +95,19 @@ app.MapMessaging(messaging =>
 Il codice dichiara solo il nome. Topic, code, prefetch, DMQ e schedule stanno in `deployment.yml`,
 alla radice del repository.
 
+Un'istruzione per endpoint: come `MapPost`, `AddRpc` e `AddPubSub` restituiscono l'endpoint appena
+aggiunto, non il builder, quindi dopo si configura solo quello:
+
+```csharp
+messaging.AddRpc("get-order", GetOrder.Handle).AddValidator<OrderValidator>();
+```
+
+- `AddValidator<T>()` valida il messaggio con FluentValidation prima dell'handler. Se non è valido
+  risponde `550 INVALID_MESSAGE`. Il validator va registrato in DI.
+- `AddEndpointFilter` e le altre estensioni ASP.NET su `IEndpointConventionBuilder` valgono solo per
+  quell'endpoint. Un'eccezione lanciata da un filtro è gestita come quelle dell'handler (550/500).
+- `AddJob` non restituisce nulla.
+
 - Nomi, gli stessi del file, in kebab-case come nella RFC (RPC, PubSub e job):
   - lettere minuscole, cifre e `-`, prima una lettera;
   - univoci per tipo. Un RPC, un PubSub e un job possono avere lo stesso nome.
@@ -193,7 +206,7 @@ che avvia l'immagine del servizio con `--run-job <nome>` (vedi
   job da un messaggio: le rotte sono diverse.
 - Niente payload: il job gira senza body. Un parametro dell'handler letto dal body fa fallire
   il run (exit code `1`) senza chiamare l'handler.
-- Niente `AddValidator` dopo `AddJob`: non c'è un messaggio da validare.
+- Niente `AddValidator` dopo `AddJob` (non compila): non c'è un messaggio da validare.
 
 ### Da riga di comando (`--run-job`)
 

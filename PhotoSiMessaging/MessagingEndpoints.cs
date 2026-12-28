@@ -56,6 +56,8 @@ internal sealed record JobRegistration(string Name, Delegate Handler);
 // What a route takes from DI, checked against the container by MapMessaging (FindUnregisteredServices).
 internal sealed record RouteServices(string Url, MethodInfo Handler, List<Type> Validators);
 
+// Collects the endpoints of the service. AddRpc/AddPubSub return the endpoint just added, not this builder: one statement
+// per endpoint, as with MapPost.
 public class MessagingRouteBuilder
 {
     private readonly RouteGroupBuilder _group;
@@ -63,7 +65,6 @@ public class MessagingRouteBuilder
     private readonly List<EndpointRegistration> _endpoints = [];
     private readonly List<RouteServices> _routes = [];
     private readonly List<JobRegistration> _jobRegistrations = [];
-    private RouteHandlerBuilder? _lastRoute;
 
     // the names of deployment.yml, kebab-case as the RFC wants them (lowercase letters, digits and '-', starting with
     // a letter): rpc and pubSub endpoints (`rpc.endpoints`, `pubsub.endpoints`, the route's last segment) and jobs
@@ -82,7 +83,7 @@ public class MessagingRouteBuilder
 
     // Rpc: the name under `rpc.endpoints` of a group in deployment.yml, on POST /rpc/<name>. The topics
     // (`subscription`, `external-subscription`) and the queue are in the file. The HTTP response body is the RPC reply.
-    public MessagingRouteBuilder AddRpc(string name, Delegate handler)
+    public MessagingEndpointBuilder AddRpc(string name, Delegate handler)
     {
         ArgumentNullException.ThrowIfNull(name);
         if (!Name.IsMatch(name))
@@ -96,7 +97,7 @@ public class MessagingRouteBuilder
     // Subscriber: the name under `pubsub.endpoints` of a group in deployment.yml, on POST /pubsub/<name>. One queue with
     // all the topics of its `subscriptions`; prefetch, dmq and the rest are in the file too. The sidecar passes the
     // topic a message came from in the X-Photosi-Topic header.
-    public MessagingRouteBuilder AddPubSub(string name, Delegate handler)
+    public MessagingEndpointBuilder AddPubSub(string name, Delegate handler)
     {
         ArgumentNullException.ThrowIfNull(name);
         if (!Name.IsMatch(name))
@@ -112,8 +113,8 @@ public class MessagingRouteBuilder
     // The service never exposes the job: no route on the messaging port, no /_init entry. Its route exists only in a
     // --run-job process, where no server listens, on /_job/<name>: never /pubsub/<name>, so the same handler can also
     // be a pubSub subscriber with the same name (the job started by a message). No payload: a handler parameter
-    // bound from the body fails the run.
-    public MessagingRouteBuilder AddJob(string name, Delegate handler)
+    // bound from the body fails the run. Returns nothing: no message to validate, no endpoint to configure.
+    public void AddJob(string name, Delegate handler)
     {
         ArgumentNullException.ThrowIfNull(name);
         ArgumentNullException.ThrowIfNull(handler);
@@ -130,9 +131,6 @@ public class MessagingRouteBuilder
         _jobRegistrations.Add(new JobRegistration(name, handler));
         // its DI services are checked at startup in the service too: the CronJob's pod builds the same container
         _routes.Add(new RouteServices(JobUrl(name), handler.Method, []));
-        // nothing to chain AddValidator to: a job has no message
-        _lastRoute = null;
-        return this;
     }
 
     // --run-job only (MapMessaging): the AddJob handlers become routes of the messaging group, with its filters (the
@@ -149,36 +147,7 @@ public class MessagingRouteBuilder
 
     internal static string JobUrl(string name) => $"/_job/{name}";
 
-    // Runs a FluentValidation validator (resolved from DI) on the inbound message BEFORE the handler.
-    // Chain it right after AddPubSub/AddRpc — it applies to that last-mapped route. On failure it
-    // throws ValidationException (INVALID_MESSAGE): the MapMessaging filter turns it into a 550 fault,
-    // rpc and pubSub alike. The service registers TValidator.
-    public MessagingRouteBuilder AddValidator<TValidator>()
-        where TValidator : class, IValidator
-    {
-        if (_lastRoute is null)
-        {
-            throw new InvalidOperationException("AddValidator must be chained after AddPubSub/AddRpc (an AddJob job has no message to validate).");
-        }
-
-        _routes[^1].Validators.Add(typeof(TValidator));
-        _lastRoute.AddEndpointFilter(async (context, next) =>
-        {
-            var validator = context.HttpContext.RequestServices.GetRequiredService<TValidator>();
-            // the message type is inferred from the validator: pick the handler argument it can validate
-            var message = context.Arguments.FirstOrDefault(argument => argument is not null && validator.CanValidateInstancesOfType(argument.GetType()));
-            if (message is not null)
-            {
-                await MessagingEndpoints.ValidateOrThrowAsync(validator, message);
-            }
-
-            return await next(context);
-        });
-
-        return this;
-    }
-
-    private MessagingRouteBuilder Add(string method, string type, string name, Delegate handler)
+    private MessagingEndpointBuilder Add(string method, string type, string name, Delegate handler)
     {
         ArgumentNullException.ThrowIfNull(handler);
         // route and /_init entry come from the same call: they cannot diverge
@@ -189,10 +158,11 @@ public class MessagingRouteBuilder
             throw new ArgumentException($"{method} \"{name}\": \"{existing.Name}\" is already registered on {existing.Url}.", nameof(name));
         }
 
-        _lastRoute = _group.MapPost(endpoint.Url, handler);
+        var route = _group.MapPost(endpoint.Url, handler);
+        var services = new RouteServices(endpoint.Url, handler.Method, []);
         _endpoints.Add(endpoint);
-        _routes.Add(new RouteServices(endpoint.Url, handler.Method, []));
-        return this;
+        _routes.Add(services);
+        return new MessagingEndpointBuilder(route, services);
     }
 
     // The services the routes take from DI are resolved only when a message arrives (GetRequiredService), so a
